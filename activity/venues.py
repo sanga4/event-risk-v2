@@ -64,7 +64,7 @@ def trade_page(http, market, cursor=None, historical=False):
 def backfill_market(store, http, market, max_pages=10, archive=None, mode="history"):
     """Bounded work slice; cursor never reset on a failed request. Both Kalshi partitions read."""
     venue, mid = market["venue"], market["market_id"]
-    partitions = [False, True] if venue == "kalshi" else [False]
+    partitions = [False, True] if venue == "kalshi" and mode == "history" else [False]
     total = 0
     for historical in partitions:
         kind = mode + ("_archive" if historical else "")
@@ -75,6 +75,13 @@ def backfill_market(store, http, market, max_pages=10, archive=None, mode="histo
         if mode == "history" and state.get("state") in {"complete", "complete_with_rejected_rows"}:
             continue
         cursor = state["cursor"] if mode == "history" else None
+        stop_ts = state["last_ts"] - 2 if mode == "live" and state["last_ts"] is not None else None
+        if mode == "live" and state["cursor"]:
+            try:
+                backlog = json.loads(state["cursor"])
+                cursor, stop_ts = backlog["cursor"], backlog["stop_ts"]
+            except (ValueError, TypeError, KeyError):
+                cursor = None
         for _ in range(max_pages):
             try:
                 rows, next_cursor, info = trade_page(http, market, cursor, historical)
@@ -85,16 +92,23 @@ def backfill_market(store, http, market, max_pages=10, archive=None, mode="histo
                 count = store.put("activity_trades", [r | dict(source="historical_api" if mode == "history" else "live_api", updated_at=observed) for r in rows], ignore=True)
                 total += count
                 timestamps = [r["ts"] for r in rows]
-                state.update(cursor=next_cursor, pages=state["pages"]+1,
+                done = next_cursor is None
+                coverage_state = ("complete_with_rejected_rows" if info["invalid"] else "complete") if done else "partial"
+                checkpoint = next_cursor
+                if mode == "live":
+                    done = done or stop_ts is None or bool(timestamps and min(timestamps) <= stop_ts)
+                    coverage_state = ("initial_tail_only" if stop_ts is None else "caught_up_since_checkpoint") if done else "partial"
+                    checkpoint = None if done else json.dumps(dict(cursor=next_cursor, stop_ts=stop_ts))
+                state.update(cursor=checkpoint, pages=state["pages"]+1,
                              rows_seen=state["rows_seen"]+info["rows"],
                              first_ts=min([x for x in [state["first_ts"], *timestamps] if x is not None], default=None),
                              last_ts=max([x for x in [state["last_ts"], *timestamps] if x is not None], default=None),
-                             state=("complete_with_rejected_rows" if info["invalid"] else "complete") if next_cursor is None else "partial",
+                             state=coverage_state,
                              error=f"rejected_rows_this_page={info['invalid']}" if info["invalid"] else None)
                 store.put("activity_coverage", [dict(coverage_id=cid, venue=venue, market_id=mid, mode=kind,
                                                      updated_at=observed, **state)])
                 cursor = next_cursor
-                if cursor is None or mode != "history":
+                if done:
                     break
                 time.sleep(.1)
             except Exception as exc:

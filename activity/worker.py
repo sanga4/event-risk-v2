@@ -10,7 +10,7 @@ import time
 import uuid
 
 from .archive import Archive, import_parquet
-from .models import make_dataset, score, train
+from .models import MODEL_VERSION, make_dataset, score, train
 from .store import Store, hydrate, remote_connection
 from .stream import BookStream
 from .venues import backfill_market, discover, is_live_market, session
@@ -41,9 +41,12 @@ class Worker:
         # Prevent overlapping volume writers, including deployment overlaps.
         import fcntl
         lock=(self.root/"worker.lock").open("w")
-        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
-            self.state={"status":"waiting_for_volume_lease"};return
+        while not self.stop.is_set():
+            try:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB);break
+            except BlockingIOError:
+                self.state={"status":"waiting_for_volume_lease"};self.stop.wait(5)
+        if self.stop.is_set():return
         store=Store(self.root/"activity.sqlite");archive=Archive(self.root/"raw");http=session()
         remote=None;last_discover=last_publish=last_train=last_archive=0;cycles=0
         changed=set()
@@ -92,23 +95,37 @@ class Worker:
                         self.stream=BookStream(poly,archive)
                         threading.Thread(target=self.stream.run,daemon=True,name="activity-books").start()
                 for m in live:
-                    n=backfill_market(store,http,m,max_pages=1,archive=archive,mode="live")
+                    n=backfill_market(store,http,m,max_pages=5,archive=archive,mode="live")
                     if n:changed.add(m["market_key"])
                 if self.stream:
                     snapshots=self.stream.snapshots()
                     store.put("activity_books",snapshots,ignore=True)
                     changed.update(f"{r['venue']}:{r['market_id']}" for r in snapshots)
                 # Round robin resumable history. Completed partitions leave the queue.
-                coverage={r["coverage_id"]:r for r in store.rows("SELECT * FROM activity_coverage WHERE mode='history'")}
-                pending=[m for m in markets if coverage.get(m["market_key"]+":history",{}).get("state") not in {"complete","complete_with_rejected_rows"}]
-                pending.sort(key=lambda m:(coverage.get(m["market_key"]+":history",{}).get("updated_at",0),m["priority"],m["market_id"]))
+                coverage={r["coverage_id"]:r for r in store.rows("SELECT * FROM activity_coverage WHERE mode LIKE 'history%'")}
+                def unfinished(m):
+                    keys=[m["market_key"]+":history"]+([m["market_key"]+":history_archive"] if m["venue"]=="kalshi" else [])
+                    states=[coverage.get(k,{}) for k in keys]
+                    return any(s.get("state") not in {"complete","complete_with_rejected_rows"} for s in states) and not any(s.get("state")=="error" and cycle-s.get("updated_at",0)<3600 for s in states)
+                pending=[m for m in markets if unfinished(m)]
+                pending.sort(key=lambda m:(m["priority"],coverage.get(m["market_key"]+":history",{}).get("updated_at",0),m["market_id"]))
                 for m in diverse(pending,int(os.getenv("ACTIVITY_HISTORY_MARKETS_PER_CYCLE","6"))):
                     n=backfill_market(store,http,m,max_pages=int(os.getenv("ACTIVITY_HISTORY_PAGES","10")),archive=archive)
                     if n:changed.add(m["market_key"])
                 if changed:
                     recorded(store,"dataset",lambda:make_dataset(store,changed))
                     changed.clear()
-                if cycle-last_train>int(os.getenv("ACTIVITY_TRAIN_SECONDS","21600")) or not store.rows("SELECT model_id FROM activity_models LIMIT 1"):
+                reviewed=remote.execute("SELECT * FROM activity_reviews").fetchall()
+                if reviewed:
+                    columns=[r[0] for r in remote.description]
+                    store.put("activity_reviews",[dict(zip(columns,r)) for r in reviewed])
+                latest=store.rows("SELECT updated_at,metrics FROM activity_models ORDER BY updated_at DESC LIMIT 1")
+                metrics=json.loads(latest[0]["metrics"]) if latest else {}
+                population=store.con.execute("SELECT count(*) FROM activity_episodes").fetchone()[0]
+                grown=population>max(100,metrics.get("eligible_rows",0)*1.5)
+                new_reviews=bool(reviewed and max(r[-1] for r in reviewed)>latest[0]["updated_at"]) if latest else False
+                changed_code=metrics.get("model_version")!=MODEL_VERSION
+                if cycle-last_train>int(os.getenv("ACTIVITY_TRAIN_SECONDS","21600")) or not latest or changed_code or (cycle-last_train>300 and (grown or new_reviews)):
                     recorded(store,"train",lambda:train(store))
                     last_train=cycle
                 recorded(store,"score",lambda:score(store))

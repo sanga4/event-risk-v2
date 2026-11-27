@@ -149,3 +149,37 @@ def test_activity_api_auth_reviews_and_empty_state():
     r=client.post("/activity/episodes/e/reviews",headers=headers,json={"label":"inconclusive","note":"missing book"})
     assert r.status_code==200
     assert con.execute("SELECT label FROM activity_reviews").fetchone()[0]=="inconclusive"
+
+
+def test_review_labels_train_a_separate_target_and_do_not_replace_outcomes():
+    s=Store(":memory:");episodes=[];reviews=[]
+    for i in range(400):
+        f={k:0.0 for k in FEATURES};f.update(relative_notional=i%15,probability=.3,warmup=1)
+        episodes.append(dict(episode_id=str(i),cutoff_ts=100000+i*3600,features=f,label=i%2,
+              label_details="{}",family_id="e"+str(i%10),n_fills=1,feature_version=FEATURE_VERSION,updated_at=time.time()))
+        reviews.append(dict(review_id=str(i),episode_id=str(i),label="worth_reviewing" if i%3 else "public_information",
+                            note="test fixture only",evidence_url="",reviewer="fixture",updated_at=time.time()))
+    s.put("activity_episodes",episodes);s.put("activity_reviews",reviews)
+    result=train(s)
+    assert result["review_status"]=="experimental_analyst_review_ranking"
+    assert result["review_labels"]==400
+    assert s.con.execute("SELECT sum(label) FROM activity_episodes").fetchone()[0]==200
+    score(s)
+    assert s.con.execute("SELECT count(review_score) FROM activity_scores").fetchone()[0]==400
+
+
+def test_live_burst_resumes_backlog_without_losing_checkpoint(monkeypatch):
+    from activity import venues
+    s=Store(":memory:");m=dict(venue="polymarket",market_id="m",condition_id="c");calls=[]
+    def page(http,market,cursor,historical):
+        calls.append(cursor)
+        if len(calls)==1:return [trade(1,100)],"old",dict(rows=1,invalid=0,payload={})
+        if cursor is None:return [trade(2,400)],"next",dict(rows=1,invalid=0,payload={})
+        if cursor=="next":return [trade(3,300)],"next2",dict(rows=1,invalid=0,payload={})
+        return [trade(4,90)],"older",dict(rows=1,invalid=0,payload={})
+    monkeypatch.setattr(venues,"trade_page",page)
+    for _ in range(4):backfill_market(s,None,m,max_pages=1,mode="live")
+    assert calls==[None,None,"next","next2"]
+    state=s.rows("SELECT state,cursor FROM activity_coverage")[0]
+    assert state==dict(state="caught_up_since_checkpoint",cursor=None)
+    assert len(s.rows("SELECT * FROM activity_trades"))==4

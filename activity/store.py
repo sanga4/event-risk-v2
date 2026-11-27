@@ -16,6 +16,12 @@ TABLES = ["activity_markets", "activity_trades", "activity_books", "activity_cov
           "activity_models", "activity_scores", "activity_runs", "activity_heartbeat", "activity_archive"]
 
 
+def ensure_remote_schema(remote):
+    remote.execute(SCHEMA)
+    remote.execute("ALTER TABLE activity_scores ADD COLUMN IF NOT EXISTS review_score DOUBLE")
+    remote.execute("ALTER TABLE activity_scores ADD COLUMN IF NOT EXISTS review_status VARCHAR")
+
+
 class Store:
     def __init__(self, path):
         self.path = str(path)
@@ -25,6 +31,9 @@ class Store:
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.executescript(SCHEMA)
+        present={r[1] for r in self.con.execute("PRAGMA table_info(activity_scores)")}
+        for col,kind in [("review_score","DOUBLE"),("review_status","VARCHAR")]:
+            if col not in present:self.con.execute(f"ALTER TABLE activity_scores ADD COLUMN {col} {kind}")
         self.con.executescript("""
          CREATE INDEX IF NOT EXISTS activity_trade_market_time ON activity_trades(venue,market_id,ts);
          CREATE INDEX IF NOT EXISTS activity_book_market_time ON activity_books(venue,market_id,ts);
@@ -57,7 +66,7 @@ class Store:
     def mirror(self, remote):
         """Publish committed local changes atomically per batch; retry safely after interruption."""
         import pyarrow as pa
-        remote.execute(SCHEMA)
+        ensure_remote_schema(remote)
         watermark = self.con.execute("SELECT watermark FROM mirror_state WHERE name='motherduck'").fetchone()
         since = watermark[0] if watermark else 0
         until = time.time()
@@ -91,7 +100,7 @@ def remote_connection():
 
 def hydrate(store, remote):
     """Restore analytical history after volume replacement without executing model artifacts."""
-    remote.execute(SCHEMA)
+    ensure_remote_schema(remote)
     counts = {}
     for table in TABLES + ["activity_reviews"]:
         if store.con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:

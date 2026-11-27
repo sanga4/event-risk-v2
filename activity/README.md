@@ -63,7 +63,11 @@ around +5 and +60 minutes, persisting around +75 minutes. It requires actually
 observed prices in every window, excludes the immediate trigger, and leaves missing
 outcomes unlabelled. These targets can contain bid/ask bounce and are not causal
 or insider findings. Human reviews have a separate append-only table and never
-silently replace this target.
+silently replace this target. The worker imports review labels and trains a separate
+review-ranking challenger once its chronological training sample contains at least
+100 reviewed episodes, including 20 positive and 20 public-information examples.
+Inconclusive reviews remain unlabelled. This model predicts reviewer interest, not
+private information. Training snapshots include the exact review manifest.
 
 Isolation Forest learns the earlier captured population. Its score is an empirical
 anomaly percentile, not an insider probability. The supervised challenger is a fixed

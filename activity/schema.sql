@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS activity_models (
  feature_version VARCHAR, metrics VARCHAR, artifact VARCHAR, artifact_sha VARCHAR, updated_at DOUBLE);
 CREATE TABLE IF NOT EXISTS activity_scores (
  score_id VARCHAR PRIMARY KEY, episode_id VARCHAR, model_id VARCHAR, anomaly DOUBLE,
- repricing_score DOUBLE, forecast_status VARCHAR, reasons VARCHAR, updated_at DOUBLE);
+ repricing_score DOUBLE, forecast_status VARCHAR, reasons VARCHAR, updated_at DOUBLE,
+ review_score DOUBLE, review_status VARCHAR);
 CREATE TABLE IF NOT EXISTS activity_reviews (
  review_id VARCHAR PRIMARY KEY, episode_id VARCHAR, label VARCHAR, note VARCHAR,
  evidence_url VARCHAR, reviewer VARCHAR, updated_at DOUBLE);

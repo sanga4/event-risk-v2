@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .core import FEATURES, FEATURE_VERSION, LABEL_VERSION, PriceSeries, build_episodes, digest, explain, label_episode
 
-MODEL_VERSION="activity-v1.1"
+MODEL_VERSION="activity-v1.2"
 
 
 def make_dataset(store, market_keys=None, now=None):
@@ -85,7 +85,8 @@ def train(store, minimum=100):
     import numpy as np
     import sklearn
     from sklearn.ensemble import IsolationForest, HistGradientBoostingClassifier
-    rows=unpack(store.rows("SELECT * FROM activity_episodes ORDER BY cutoff_ts,episode_id"))
+    rows=unpack(store.rows("SELECT * FROM activity_episodes ORDER BY cutoff_ts DESC,episode_id LIMIT 100000"))
+    rows.sort(key=lambda r:(r["cutoff_ts"],r["episode_id"]))
     eligible=[r for r in rows if r["features"]["warmup"]]
     if len(eligible)<minimum:
         return dict(status="waiting_for_data",eligible=len(eligible),required=minimum)
@@ -106,7 +107,10 @@ def train(store, minimum=100):
     books=sum(r["features"]["book_available"] for r in all_train)
     names=[f for f in FEATURES if books>=200 or f not in {"spread","log_ask_depth","depth_fraction","book_available"}]
     x=lambda rs: np.asarray([[r["features"][f] for f in names] for r in rs],dtype=float)
-    dataset_hash=digest([(r["episode_id"],r["features"],r["label"],r["label_details"]) for r in sample])
+    latest_reviews={}
+    for review in store.rows("SELECT * FROM activity_reviews ORDER BY updated_at DESC"):
+        latest_reviews.setdefault(review["episode_id"],review)
+    dataset_hash=digest([[(r["episode_id"],r["features"],r["label"],r["label_details"]) for r in sample],latest_reviews])
     mid=digest([dataset_hash,FEATURE_VERSION,LABEL_VERSION,MODEL_VERSION,sklearn.__version__])[:24]
     old=store.rows("SELECT model_id FROM activity_models WHERE model_id=? LIMIT 1",(mid,))
     if old:
@@ -117,6 +121,7 @@ def train(store, minimum=100):
         root=Path(store.path).parent/"datasets";root.mkdir(parents=True,exist_ok=True)
         path=root/(dataset_hash+".jsonl.gz")
         with gzip.open(path,"wt") as out:
+            out.write(json.dumps(dict(record_type="manifest",model_version=MODEL_VERSION,reviews=latest_reviews),sort_keys=True)+"\n")
             for row in sample:out.write(json.dumps(row,sort_keys=True,default=str)+"\n")
         dataset_uri=f"activity/datasets/{path.name}"
     anomaly=IsolationForest(n_estimators=100,max_samples=min(512,len(all_train)),random_state=42,n_jobs=1)
@@ -151,11 +156,27 @@ def train(store, minimum=100):
                  [r["features"]["relative_notional"] for r in unseen])
         metrics["supervised_status"]="experimental_uncalibrated_shadow"
         metrics["supervised_training_rows"]=len(train_rows)
+        metrics["supervised_training_cutoff"]=max(r["cutoff_ts"] for r in train_rows)
         metrics["supervised_training_positives"]=sum(r["label"] for r in train_rows)
         metrics["limitations"]=["No independent insider-status labels", "No public-news timeline", "Historical trade-price targets can contain bid/ask bounce"]
         if metrics["supervised_training_positives"]<25:
             metrics["limitations"].append("Fewer than 25 positive training episodes; forecast is a weak experimental challenger")
-    bundle=dict(anomaly=anomaly,reference=reference,classifier=classifier,features=names,
+    reviewed=[]
+    for row in sample:
+        review=latest_reviews.get(row["episode_id"])
+        if review and review["label"] in {"worth_reviewing","external_finding","public_information"}:
+            reviewed.append(row | dict(label=int(review["label"]!="public_information")))
+    review_classifier=None
+    metrics["review_labels"]=len(reviewed)
+    metrics["review_status"]="waiting_for_independent_review_labels"
+    ra,rv,rt=temporal_split(reviewed)
+    if len(ra)>=100 and sum(r["label"] for r in ra)>=20 and sum(1-r["label"] for r in ra)>=20:
+        review_classifier=HistGradientBoostingClassifier(max_iter=100,max_leaf_nodes=10,l2_regularization=5,random_state=42)
+        review_classifier.fit(x(ra),[r["label"] for r in ra])
+        metrics["review_status"]="experimental_analyst_review_ranking"
+        metrics["review_training_cutoff"]=max(r["cutoff_ts"] for r in ra)
+        metrics["review_test"]=evaluation([r["label"] for r in rt],review_classifier.predict_proba(x(rt))[:,1] if rt else [],[r["features"]["relative_notional"] for r in rt])
+    bundle=dict(anomaly=anomaly,reference=reference,classifier=classifier,review_classifier=review_classifier,features=names,
                 feature_version=FEATURE_VERSION,metrics=metrics)
     artifact=pickle.dumps(bundle,protocol=5)
     store.put("activity_models",[dict(model_id=mid,model_type="isolation_forest+repricing_challenger",
@@ -185,7 +206,7 @@ def score(store, since=None):
     params=[model["model_id"]]
     if since is not None:
         sql+=" AND e.cutoff_ts>=?";params.append(since)
-    rows=unpack(store.rows(sql+" ORDER BY e.cutoff_ts",params))
+    rows=unpack(store.rows(sql+" ORDER BY e.cutoff_ts DESC LIMIT 20000",params))
     records=[]
     for offset in range(0,len(rows),5000):
         part=rows[offset:offset+5000]
@@ -193,11 +214,14 @@ def score(store, since=None):
         raw=-bundle["anomaly"].score_samples(x)
         percentile=np.searchsorted(bundle["reference"],raw,side="right")/len(bundle["reference"])*100
         forecast=bundle["classifier"].predict_proba(x)[:,1] if bundle["classifier"] is not None else [None]*len(part)
-        for e,a,p in zip(part,percentile,forecast):
+        review_score=bundle.get("review_classifier").predict_proba(x)[:,1] if bundle.get("review_classifier") is not None else [None]*len(part)
+        for e,a,p,rp in zip(part,percentile,forecast,review_score):
             warm=bool(e["features"]["warmup"])
             records.append(dict(score_id=digest([e["episode_id"],model["model_id"]]),episode_id=e["episode_id"],
                 model_id=model["model_id"],anomaly=float(a) if warm else None,repricing_score=float(p) if p is not None and warm else None,
-                forecast_status="insufficient_baseline" if not warm else ("historical_training_row" if e["cutoff_ts"]<=bundle["metrics"]["training_cutoff"] else "experimental_uncalibrated_shadow") if p is not None else "insufficient_training_labels",
+                forecast_status="insufficient_baseline" if not warm else ("historical_training_row" if e["cutoff_ts"]<=bundle["metrics"].get("supervised_training_cutoff",bundle["metrics"]["training_cutoff"]) else "experimental_uncalibrated_shadow") if p is not None else "insufficient_training_labels",
+                review_score=float(rp) if rp is not None and warm else None,
+                review_status=bundle["metrics"].get("review_status","waiting_for_independent_review_labels"),
                 reasons=explain(e),updated_at=time.time()))
     store.put("activity_scores",records)
     return dict(status="scored",scored=len(records),model_id=model["model_id"])
