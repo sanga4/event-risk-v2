@@ -10,16 +10,20 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+import weakref
 
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 TABLES = ["activity_markets", "activity_trades", "activity_books", "activity_coverage", "activity_episodes",
           "activity_models", "activity_scores", "activity_runs", "activity_heartbeat", "activity_archive"]
+_prepared=weakref.WeakKeyDictionary()
 
 
 def ensure_remote_schema(remote):
+    if remote in _prepared:return
     remote.execute(SCHEMA)
     remote.execute("ALTER TABLE activity_scores ADD COLUMN IF NOT EXISTS review_score DOUBLE")
     remote.execute("ALTER TABLE activity_scores ADD COLUMN IF NOT EXISTS review_status VARCHAR")
+    _prepared[remote]=True
 
 
 class Store:
@@ -79,7 +83,7 @@ class Store:
             counts[table] = len(rows)
             for i in range(0, len(rows), 5000):
                 batch = rows[i:i+5000]
-                desc = {r[0]: r[1] for r in remote.execute(f"DESCRIBE {table}").fetchall()}
+                desc = {r[1]: r[2] for r in self.con.execute(f"PRAGMA table_info({table})")}
                 types = {"VARCHAR": pa.string(), "DOUBLE": pa.float64(), "INTEGER": pa.int32(), "BIGINT": pa.int64()}
                 schema = pa.schema([(c, types.get(desc[c], pa.string())) for c in batch[0]])
                 remote.register("activity_batch", pa.Table.from_pylist(batch, schema=schema))
