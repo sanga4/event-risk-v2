@@ -47,7 +47,7 @@ def install(app,db):
         age=time.time()-heartbeat["updated_at"] if heartbeat else None
         coverage=records(cur,"SELECT venue,mode,state,count(*) markets FROM activity_coverage GROUP BY ALL ORDER BY venue,mode,state")
         runs=[decode(r,["stats"]) for r in records(cur,"SELECT * FROM activity_runs ORDER BY started_at DESC LIMIT 12")]
-        return dict(initialized=True,status="running" if age is not None and age<600 else "stale_or_starting",
+        return dict(initialized=True,status=heartbeat["details"].get("status","running") if age is not None and age<600 else "stale_or_starting",
                     heartbeat=heartbeat,heartbeat_age_seconds=age,counts=counts,coverage=coverage,runs=runs,
                     interpretation="Anomaly is a training-population percentile, not probability of insider trading. Repricing scores are experimental and uncalibrated.",
                     news_coverage="not collected",historical_depth="Only actual imported or captured books; no reconstructed history from trades alone.")

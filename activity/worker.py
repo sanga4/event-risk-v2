@@ -13,13 +13,14 @@ from .archive import Archive, import_parquet
 from .models import make_dataset, score, train
 from .store import Store, hydrate, remote_connection
 from .stream import BookStream
-from .venues import backfill_market, discover, session
+from .venues import backfill_market, discover, is_live_market, session
 
 log=logging.getLogger("activity")
 
 
 def recorded(store,job,fn):
     rid=uuid.uuid4().hex;start=time.time()
+    log.info("starting %s",job)
     try:
         stats=fn();status="ok";error=None
     except Exception as exc:
@@ -46,12 +47,15 @@ class Worker:
         store=Store(self.root/"activity.sqlite");archive=Archive(self.root/"raw");http=session()
         remote=None;last_discover=last_publish=last_train=last_archive=0;cycles=0
         changed=set()
+        live_checks={}
         while not self.stop.is_set():
             cycle=time.time()
             try:
                 if remote is None:
                     remote=remote_connection()
                     recorded(store,"restore",lambda:hydrate(store,remote))
+                    store.heartbeat(status="initializing",at=time.time())
+                    store.mirror(remote)
                 if cycle-last_discover>3600:
                     recorded(store,"discover",lambda:dict(markets=discover(remote,store,int(os.getenv("ACTIVITY_CATALOG_LIMIT","3000")))))
                     last_discover=cycle
@@ -69,9 +73,21 @@ class Worker:
                         if len(picked)>=limit:break
                     return picked
                 current=[m for m in markets if not m["close_ts"] or m["close_ts"]>cycle]
-                live=diverse(current,int(os.getenv("ACTIVITY_LIVE_MARKETS","20")))
+                live=[]
+                limit=int(os.getenv("ACTIVITY_LIVE_MARKETS","20"))
+                for m in diverse(current,max(80,limit*4)):
+                    cached=live_checks.get(m["market_key"])
+                    if cached is None or cycle-cached[1]>3600:
+                        try:cached=(is_live_market(http,m),cycle)
+                        except Exception:cached=(False,cycle-3300)
+                        live_checks[m["market_key"]]=cached
+                    if cached[0]:live.append(m)
+                    if len(live)>=limit:break
+                poly=[m for m in live if m["venue"]=="polymarket"]
+                desired={str(a) for m in poly for a in json.loads(m["assets_json"])}
+                if self.stream and set(self.stream.assets)!=desired:
+                    self.stream.close();self.stream=None
                 if self.stream is None and live:
-                    poly=[m for m in live if m["venue"]=="polymarket"]
                     if poly:
                         self.stream=BookStream(poly,archive)
                         threading.Thread(target=self.stream.run,daemon=True,name="activity-books").start()

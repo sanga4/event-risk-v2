@@ -109,20 +109,37 @@ def discover(remote, store, limit=2000):
     # Graph membership supplies scope; leadership gets priority, without volume filtering.
     cursor = remote.execute("""SELECT venue,market_id,event_id,event_title,title,condition_id,
           clob_token_ids,epoch(close_time) FROM v_market_latest
-        WHERE (venue='polymarket' AND condition_id IS NOT NULL) OR venue='kalshi'
+        WHERE ((venue='polymarket' AND condition_id IS NOT NULL) OR venue='kalshi')
+          AND (('mkt:'||venue||':'||market_id) IN
+                (SELECT node_id FROM nodes_asof(current_timestamp,current_timestamp) WHERE node_type='market')
+               OR regexp_matches(lower(event_title||' '||title),'ceo|resign|rejoin|reinstat|jensen|nvidia'))
         ORDER BY CASE WHEN lower(event_title||' '||title) LIKE '%jensen%'
                         OR lower(event_title||' '||title) LIKE '%nvidia%' THEN 0
                       WHEN regexp_matches(lower(event_title||' '||title), 'ceo|resign|rejoin|reinstat') THEN 1
                       ELSE 2 END, first_seen_at DESC LIMIT ?""", [limit])
     candidates = cursor.fetchall()
     graph_ids = {r[0] for r in remote.execute("SELECT node_id FROM nodes_asof(current_timestamp,current_timestamp) WHERE node_type='market'").fetchall()}
-    count = 0
+    try:
+        resolved={(v,m):t or 0 for v,m,t in remote.execute("SELECT venue,market_id,min(epoch(resolved_at)) FROM market_resolutions GROUP BY venue,market_id").fetchall()}
+    except Exception:
+        resolved={}
+    records = []
     for venue, mid, event, event_title, title, condition, assets, close in candidates:
         text = f"{event_title} {title}".lower()
         priority = 0 if any(s in text for s in ("jensen", "nvidia")) else 1 if any(s in text for s in ("ceo", "resign", "rejoin", "reinstat")) else 2
         if priority == 2 and f"mkt:{venue}:{mid}" not in graph_ids:
             continue
-        count += store.put("activity_markets", [dict(market_key=f"{venue}:{mid}", venue=venue,market_id=mid,
+        records.append(dict(market_key=f"{venue}:{mid}", venue=venue,market_id=mid,
                          event_id=event, title=title or event_title, condition_id=condition,
-                         assets_json=assets or "[]", close_ts=close,priority=priority, updated_at=time.time())])
-    return count
+                         assets_json=assets or "[]", close_ts=resolved.get((venue,mid),close),priority=priority, updated_at=time.time()))
+    return store.put("activity_markets", records)
+
+
+def is_live_market(http,market):
+    """Scheduled close isn't sufficient: contracts can resolve early, including CEO returns."""
+    if market["venue"]=="polymarket":
+        r=http.get(f"https://gamma-api.polymarket.com/markets/{market['market_id']}",timeout=20)
+        r.raise_for_status();m=r.json()
+        return bool(m.get("active") and not m.get("closed") and m.get("enableOrderBook",True))
+    r=http.get(f"{KALSHI}/markets/{market['market_id']}",timeout=20);r.raise_for_status()
+    return r.json().get("market",{}).get("status") in {"open","active"}
