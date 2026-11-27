@@ -102,6 +102,11 @@ External findings require a source URL. Available routes:
 * `GET /activity/episodes`, `/activity/episodes/{id}`, `/activity/dataset`
 * `POST /activity/episodes/{id}/reviews`
 
+`GET /activity/dataset` returns `next_cursor`; follow it with the same `limit` to
+export the complete published episode population without offset duplication.
+Worker recovery restores bounded hot data; independent CLI research restoration
+with `ACTIVITY_WORKER=0` can restore the full published history into a larger spool.
+
 Production worker health is `/health`; captured freshness and errors are in the
 authenticated status endpoint. A stale heartbeat is never treated as an empty market.
 The existing collector/graph and pricing jobs are independent of this worker.

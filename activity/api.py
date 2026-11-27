@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import base64
+import math
 import time
 import uuid
 from typing import Literal
@@ -112,10 +114,19 @@ def install(app,db):
         return dict(review_id=rid,episode_id=episode_id,label=body.label)
 
     @router.get("/dataset")
-    def dataset(limit:int=Query(1000,ge=1,le=100000),cur=Depends(db)):
+    def dataset(limit:int=Query(1000,ge=1,le=100000),cursor:str=Query("",max_length=2048),cur=Depends(db)):
         if not ready(cur):return dict(items=[])
-        return dict(items=[decode(r,["features","quality","label_details"]) for r in records(cur,
-                    "SELECT * FROM activity_episodes ORDER BY cutoff_ts LIMIT ?",[limit])],
+        params=[];where=""
+        if cursor:
+            try:
+                ts,eid=json.loads(base64.urlsafe_b64decode(cursor+"="*(-len(cursor)%4)))
+                if not isinstance(ts,(int,float)) or not math.isfinite(ts) or not isinstance(eid,str) or len(eid)>128:raise ValueError()
+            except Exception:raise HTTPException(422,"invalid dataset cursor")
+            where=" WHERE cutoff_ts>? OR (cutoff_ts=? AND episode_id>?)";params=[ts,ts,eid]
+        rows=records(cur,"SELECT * FROM activity_episodes"+where+" ORDER BY cutoff_ts,episode_id LIMIT ?",params+[limit+1])
+        more=len(rows)>limit;rows=rows[:limit]
+        next_cursor=base64.urlsafe_b64encode(json.dumps([rows[-1]["cutoff_ts"],rows[-1]["episode_id"]]).encode()).decode().rstrip("=") if more else None
+        return dict(items=[decode(r,["features","quality","label_details"]) for r in rows],next_cursor=next_cursor,
                     target="Observed persistent repricing; no inferred insider ground truth")
 
     app.include_router(router)

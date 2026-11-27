@@ -126,7 +126,12 @@ def hydrate(store, remote):
     for table in TABLES + ["activity_reviews"]:
         if store.con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
             continue
-        cursor = remote.execute(f"SELECT * FROM {table}")
+        limits={"activity_trades":(int(os.getenv("ACTIVITY_HOT_TRADES","200000")),"ts"),
+                "activity_episodes":(int(os.getenv("ACTIVITY_HOT_EPISODES","75000")),"cutoff_ts"),
+                "activity_scores":(150000,"updated_at"),"activity_books":(20000,"ts"),"activity_models":(5,"updated_at")}
+        bounded=limits.get(table) if os.getenv("ACTIVITY_WORKER")=="1" else None
+        suffix=f" ORDER BY {bounded[1]} DESC LIMIT {bounded[0]}" if bounded else ""
+        cursor = remote.execute(f"SELECT * FROM {table}{suffix}")
         cols = [d[0] for d in cursor.description]
         total = 0
         while batch := cursor.fetchmany(5000):

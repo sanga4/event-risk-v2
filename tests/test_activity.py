@@ -204,3 +204,30 @@ def test_unchanged_dataset_does_not_rewrite_previous_features():
     s.put("activity_trades",[trade(i,now-20000+i*60)|dict(source="fixture",updated_at=now) for i in range(40)])
     assert make_dataset(s,now=now)["episodes"]==40
     assert make_dataset(s,now=now+1)["episodes"]==0
+
+
+def test_worker_restore_is_bounded_while_research_restore_can_read_full_history(monkeypatch):
+    from activity.store import hydrate
+    remote=duckdb.connect();source=Store(":memory:");now=time.time()
+    source.put("activity_trades",[dict(trade_id=str(i),ts=float(i),updated_at=now) for i in range(5)])
+    source.mirror(remote)
+    monkeypatch.setenv("ACTIVITY_WORKER","1");monkeypatch.setenv("ACTIVITY_HOT_TRADES","2")
+    target=Store(":memory:");hydrate(target,remote)
+    assert {r["trade_id"] for r in target.rows("SELECT trade_id FROM activity_trades")}=={"3","4"}
+    monkeypatch.setenv("ACTIVITY_WORKER","0")
+    research=Store(":memory:");hydrate(research,remote)
+    assert len(research.rows("SELECT trade_id FROM activity_trades"))==5
+
+
+def test_dataset_cursor_exports_all_rows_with_same_cutoff_without_duplicates():
+    con=duckdb.connect();con.execute(SCHEMA)
+    for i in range(5):con.execute("INSERT INTO activity_episodes (episode_id,cutoff_ts) VALUES (?,100)",[str(i)])
+    def db():yield con.cursor()
+    app=FastAPI();install(app,db);client=TestClient(app);ids=[];cursor=""
+    while True:
+        r=client.get("/activity/dataset",params={"limit":2,"cursor":cursor}).json()
+        ids.extend(x["episode_id"] for x in r["items"])
+        cursor=r["next_cursor"]
+        if cursor is None:break
+    assert ids==["0","1","2","3","4"]
+    assert client.get("/activity/dataset",params={"cursor":"broken"}).status_code==422
