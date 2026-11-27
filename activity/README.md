@@ -96,6 +96,17 @@ hash; model artifacts have SHA-256 digests and must come from the trusted worker
 
 The Unusual activity tab displays episodes, evidence, model results, source coverage,
 and downloadable training rows. Review actions use the existing API-key authentication.
+Episode rows show BUY/SELL and the authoritative token outcome (YES/NO), with explicit
+exposure in detail. Mixed episodes retain their mixed action. Kalshi public executions
+are normalized to the YES book, so SELL YES has NO exposure. Opaque Polymarket tokens
+without authoritative outcome metadata remain UNKNOWN rather than guessed by index.
+First execution and individual fill timestamps are UTC at the retained source precision;
+the minute-end scoring cutoff is labelled separately. Detail execution rows match the
+episode wallet, asset and minute; the price chart includes surrounding market context.
+Native venue links resolve through public Gamma/Kalshi metadata and are cached hourly.
+Metadata failures leave episode evidence available and mark the link unavailable.
+Training exports include action, outcome, exposure and execution/cutoff timestamps;
+training and coverage tables also offer native venue links.
 External findings require a source URL. Available routes:
 
 * `GET /activity/status`, `/activity/models`, `/activity/coverage`

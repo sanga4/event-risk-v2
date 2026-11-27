@@ -10,6 +10,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from .presentation import decorate,references,utc_time,venue_link
 
 
 def records(cur,sql,params=()):
@@ -65,6 +66,9 @@ def install(app,db):
         items=records(cur,"""SELECT m.*,c.mode,c.state,c.pages,c.rows_seen,c.first_ts,c.last_ts,c.error,c.updated_at AS coverage_updated
                FROM activity_markets m LEFT JOIN activity_coverage c USING(venue,market_id)
                WHERE lower(m.title) LIKE ? ORDER BY m.priority,m.title,c.mode LIMIT ?""",[f"%{q.lower()}%",limit])
+        for row in items:
+            row["first_execution_at"]=utc_time(row["first_ts"])
+            row["last_execution_at"]=utc_time(row["last_ts"])
         return dict(items=items,archives=records(cur,"SELECT * FROM activity_archive ORDER BY updated_at DESC LIMIT 20"))
 
     @router.get("/episodes")
@@ -76,30 +80,51 @@ def install(app,db):
         model=cur.execute("SELECT model_id FROM activity_models ORDER BY updated_at DESC LIMIT 1").fetchone()
         order="s.anomaly DESC NULLS LAST,e.notional DESC,e.cutoff_ts DESC" if sort=="anomaly" else "e.cutoff_ts DESC"
         sql=f"""SELECT e.episode_id,e.venue,e.market_id,e.asset_id,e.wallet,e.start_ts,e.cutoff_ts,e.direction,
-            e.notional,e.n_fills,e.price,e.quality,e.label,e.label_details,m.title,
+            e.notional,e.n_fills,e.price,e.quality,e.features,e.label,e.label_details,m.title,
             s.model_id,s.anomaly,s.repricing_score,s.forecast_status,s.reasons,m.assets_json
           FROM activity_episodes e JOIN activity_markets m USING(venue,market_id)
           LEFT JOIN activity_scores s ON s.episode_id=e.episode_id AND s.model_id=?
           WHERE lower(m.title) LIKE ? AND (?='all' OR e.venue=?) AND e.cutoff_ts>=?
             AND (coalesce(s.anomaly,0)>=?) AND e.notional>=? ORDER BY {order} LIMIT ?"""
         rows=records(cur,sql,[model[0] if model else "",f"%{q.lower()}%",venue,venue,time.time()-days*86400,minimum,min_notional,limit])
+        refs=references(cur,rows)
         for r in rows:
-            assets=json.loads(r.pop("assets_json") or "[]")
-            r["outcome"]="YES" if r["asset_id"]=="YES" else "Yes" if assets and r["asset_id"]==str(assets[0]) else "No" if len(assets)>1 and r["asset_id"]==str(assets[1]) else r["asset_id"]
+            decorate(r,refs.get((r["venue"],r["market_id"])),r.pop("assets_json"))
+            r.pop("features",None)
         return dict(items=[decode(r,["quality","label_details","reasons"]) for r in rows],model_id=model[0] if model else None)
 
     @router.get("/episodes/{episode_id}")
     def detail(episode_id:str,cur=Depends(db)):
         if not ready(cur):raise HTTPException(404,"activity not initialized")
-        rows=records(cur,"SELECT e.*,m.title,m.event_id FROM activity_episodes e JOIN activity_markets m USING(venue,market_id) WHERE episode_id=?",[episode_id])
+        rows=records(cur,"SELECT e.*,m.title,m.event_id,m.assets_json FROM activity_episodes e JOIN activity_markets m USING(venue,market_id) WHERE episode_id=?",[episode_id])
         if not rows:raise HTTPException(404,"episode not found")
         e=decode(rows[0],["features","quality","label_details"])
+        ref=references(cur,[e]).get((e["venue"],e["market_id"]),{})
+        decorate(e,ref,e.pop("assets_json"))
+        e["contract_url"]=venue_link(e["venue"],e["market_id"],ref,e["event_id"])
+        params=[e["venue"],e["market_id"],e["asset_id"],e["wallet"],e["cutoff_ts"]-60,e["cutoff_ts"]]
+        predicate="venue=? AND market_id=? AND asset_id=? AND coalesce(wallet,'')=coalesce(?,'') AND ts>=? AND ts<?"
+        summary=records(cur,"SELECT count(*) AS n,max(ts) AS last_ts FROM activity_trades WHERE "+predicate,params)[0]
+        executions=records(cur,"SELECT * FROM activity_trades WHERE "+predicate+" ORDER BY ts,trade_id LIMIT 1000",params)
+        for t in executions:decorate(t,ref)
+        e["first_execution_at"]=utc_time(e["start_ts"])
+        e["last_execution_at"]=utc_time(summary["last_ts"])
         trades=records(cur,"SELECT * FROM activity_trades WHERE venue=? AND market_id=? AND asset_id=? AND ts BETWEEN ? AND ? ORDER BY ts LIMIT 1000",
                        [e["venue"],e["market_id"],e["asset_id"],e["start_ts"]-300,e["cutoff_ts"]+4800])
         scores=[decode(r,["reasons"]) for r in records(cur,"SELECT * FROM activity_scores WHERE episode_id=? ORDER BY updated_at DESC LIMIT 5",[episode_id])]
         reviews=records(cur,"SELECT * FROM activity_reviews WHERE episode_id=? ORDER BY updated_at DESC",[episode_id])
-        return dict(episode=e,trades=trades,scores=scores,reviews=reviews,
+        return dict(episode=e,trades=trades,executions=executions,execution_count=summary["n"],executions_truncated=summary["n"]>len(executions),scores=scores,reviews=reviews,
                     market_node=f"mkt:{e['venue']}:{e['market_id']}")
+
+    @router.get("/contracts/{venue}/{market_id}")
+    def external_contract(venue:Literal["polymarket","kalshi"],market_id:str,cur=Depends(db)):
+        if not ready(cur):raise HTTPException(404,"activity not initialized")
+        markets=records(cur,"SELECT * FROM activity_markets WHERE venue=? AND market_id=?",[venue,market_id])
+        if not markets:raise HTTPException(404,"market not found")
+        ref=references(cur,markets).get((venue,market_id),{})
+        url=venue_link(venue,market_id,ref,markets[0]["event_id"])
+        if not url:raise HTTPException(502,"venue link temporarily unavailable")
+        return dict(venue=venue,market_id=market_id,url=url)
 
     @router.post("/episodes/{episode_id}/reviews")
     def review(episode_id:str,body:Review,cur=Depends(db)):
@@ -126,6 +151,8 @@ def install(app,db):
         rows=records(cur,"SELECT * FROM activity_episodes"+where+" ORDER BY cutoff_ts,episode_id LIMIT ?",params+[limit+1])
         more=len(rows)>limit;rows=rows[:limit]
         next_cursor=base64.urlsafe_b64encode(json.dumps([rows[-1]["cutoff_ts"],rows[-1]["episode_id"]]).encode()).decode().rstrip("=") if more else None
+        refs=references(cur,rows)
+        for r in rows:decorate(r,refs.get((r["venue"],r["market_id"])))
         return dict(items=[decode(r,["features","quality","label_details"]) for r in rows],next_cursor=next_cursor,
                     target="Observed persistent repricing; no inferred insider ground truth")
 
