@@ -21,6 +21,8 @@ recovery proceeds through a separate queue; collection scope is shown in the UI.
 `ACTIVITY_CATALOG_LIMIT=20000`, `ACTIVITY_LIVE_MARKETS=20`,
 `ACTIVITY_HISTORY_MARKETS_PER_CYCLE=6`, `ACTIVITY_HISTORY_PAGES=10` control the initial
 budget. Initial catalog includes graph markets and prioritized company leadership.
+A checked-in initial 45-market sampling manifest prioritizes a diverse historical
+research set, including the Jensen example; it contains metadata, not labels.
 Historical exhaustion means that the particular API partition has no next cursor;
 it does not establish that every execution ever made is retained by the source.
 

@@ -51,6 +51,8 @@ class Worker:
         remote=None;last_discover=last_publish=last_train=last_archive=0;cycles=0
         changed=set()
         live_checks={}
+        manifest=json.loads((Path(__file__).parent/"bootstrap_markets.json").read_text())
+        research_keys={m["venue"]+":"+m["market_id"] for m in manifest["markets"]}
         while not self.stop.is_set():
             cycle=time.time()
             try:
@@ -61,6 +63,8 @@ class Worker:
                     store.mirror(remote)
                 if cycle-last_discover>3600:
                     recorded(store,"discover",lambda:dict(markets=discover(remote,store,int(os.getenv("ACTIVITY_CATALOG_LIMIT","3000")))))
+                    existing={r["market_key"] for r in store.rows("SELECT market_key FROM activity_markets")}
+                    store.put("activity_markets",[m|dict(market_key=m["venue"]+":"+m["market_id"],updated_at=time.time()) for m in manifest["markets"] if m["venue"]+":"+m["market_id"] not in existing])
                     last_discover=cycle
                 if cycles==0:
                     for url in json.loads(os.getenv("ACTIVITY_ARCHIVE_URLS","[]")):
@@ -108,7 +112,7 @@ class Worker:
                     states=[coverage.get(k,{}) for k in keys]
                     return any(s.get("state") not in {"complete","complete_with_rejected_rows"} for s in states) and not any(s.get("state")=="error" and cycle-s.get("updated_at",0)<3600 for s in states)
                 pending=[m for m in markets if unfinished(m)]
-                pending.sort(key=lambda m:(m["priority"],coverage.get(m["market_key"]+":history",{}).get("updated_at",0),m["market_id"]))
+                pending.sort(key=lambda m:(0 if m["market_key"] in research_keys else m["priority"]+1,coverage.get(m["market_key"]+":history",{}).get("updated_at",0),m["market_id"]))
                 for m in diverse(pending,int(os.getenv("ACTIVITY_HISTORY_MARKETS_PER_CYCLE","6"))):
                     n=backfill_market(store,http,m,max_pages=int(os.getenv("ACTIVITY_HISTORY_PAGES","10")),archive=archive)
                     if n:changed.add(m["market_key"])
