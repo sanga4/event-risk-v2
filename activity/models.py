@@ -44,6 +44,8 @@ def make_dataset(store, market_keys=None, now=None, incremental=False):
                 if (previous["book_available"] and not e["features"]["book_available"]) or (previous["warmup"] and not e["features"]["warmup"]):
                     e["features"]=previous;e["quality"]=json.loads(old["quality"])
             lab = label_episode(e, price_by_asset[e["asset_id"]], now)
+            if lab["label"] is None and old and old["label"] is not None:
+                lab=json.loads(old["label_details"])  # cache eviction cannot erase an observed outcome
             labels += lab["label"] is not None
             if old and old["features"]==json.dumps(e["features"],sort_keys=True) and old["quality"]==json.dumps(e["quality"],sort_keys=True) and old["label"]==lab["label"] and old["label_details"]==json.dumps(lab,sort_keys=True):
                 continue

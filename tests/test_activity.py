@@ -255,3 +255,15 @@ def test_incomplete_live_minute_is_processed_next_cycle_even_without_another_tra
     assert s.rows("SELECT * FROM activity_dirty")
     assert make_dataset(s,now=12061,incremental=True)["episodes"]==1
     assert not s.rows("SELECT * FROM activity_dirty")
+
+
+def test_observed_outcome_survives_future_prices_leaving_hot_cache():
+    s=Store(":memory:");cutoff=12060
+    s.put("activity_markets",[dict(market_key="polymarket:m",venue="polymarket",market_id="m",event_id="e",updated_at=cutoff)])
+    points=[(12000,.2),(cutoff+300,.2),(cutoff+3600,.3),(cutoff+4500,.28)]
+    s.put("activity_trades",[trade(i,t,price=p)|dict(source="fixture",updated_at=cutoff+5000) for i,(t,p) in enumerate(points)])
+    make_dataset(s,now=cutoff+5000)
+    assert s.con.execute("SELECT label FROM activity_episodes WHERE cutoff_ts=?",(cutoff,)).fetchone()[0]==1
+    s.con.execute("DELETE FROM activity_trades WHERE ts>?",(cutoff,));s.con.commit()
+    make_dataset(s,now=cutoff+5001)
+    assert s.con.execute("SELECT label FROM activity_episodes WHERE cutoff_ts=?",(cutoff,)).fetchone()[0]==1
