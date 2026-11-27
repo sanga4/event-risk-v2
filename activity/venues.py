@@ -89,7 +89,10 @@ def backfill_market(store, http, market, max_pages=10, archive=None, mode="histo
                 if archive:
                     archive.write(dict(source=f"{venue}_trades", market_id=mid, received_at=observed,
                                        request_cursor=cursor, historical=historical, payload=info["payload"]))
-                count = store.put("activity_trades", [r | dict(source="historical_api" if mode == "history" else "live_api", updated_at=observed) for r in rows], ignore=True)
+                known={r["trade_id"] for r in store.rows("SELECT trade_id FROM activity_trades WHERE trade_id IN ("+",".join("?" for _ in rows)+")",[r["trade_id"] for r in rows])} if rows else set()
+                unseen=[r for r in rows if r["trade_id"] not in known]
+                if unseen:store.mark_dirty(venue,mid,min(r["ts"] for r in unseen),max(r["ts"] for r in unseen))
+                count = store.put("activity_trades", [r | dict(source="historical_api" if mode == "history" else "live_api", updated_at=observed) for r in unseen], ignore=True)
                 total += count
                 timestamps = [r["ts"] for r in rows]
                 done = next_cursor is None

@@ -43,6 +43,7 @@ class Store:
          CREATE INDEX IF NOT EXISTS activity_book_market_time ON activity_books(venue,market_id,ts);
          CREATE INDEX IF NOT EXISTS activity_episode_time ON activity_episodes(cutoff_ts);
          CREATE TABLE IF NOT EXISTS mirror_state (name TEXT PRIMARY KEY, watermark REAL);
+         CREATE TABLE IF NOT EXISTS activity_dirty (venue TEXT,market_id TEXT,start_ts REAL,end_ts REAL,PRIMARY KEY(venue,market_id));
         """)
         self.con.commit()
 
@@ -66,6 +67,11 @@ class Store:
 
     def heartbeat(self, **details):
         self.put("activity_heartbeat", [dict(worker_id="activity", details=details, updated_at=time.time())])
+
+    def mark_dirty(self,venue,market_id,start,end):
+        self.con.execute("""INSERT INTO activity_dirty VALUES (?,?,?,?) ON CONFLICT(venue,market_id)
+          DO UPDATE SET start_ts=min(start_ts,excluded.start_ts),end_ts=max(end_ts,excluded.end_ts)""",(venue,market_id,start,end))
+        self.con.commit()
 
     def compact(self):
         """Bound the hot spool only after successful publication. Full history remains remote.

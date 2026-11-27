@@ -104,7 +104,6 @@ class Worker:
                 if self.stream:
                     snapshots=self.stream.snapshots()
                     store.put("activity_books",snapshots,ignore=True)
-                    changed.update(f"{r['venue']}:{r['market_id']}" for r in snapshots)
                 # Round robin resumable history. Completed partitions leave the queue.
                 coverage={r["coverage_id"]:r for r in store.rows("SELECT * FROM activity_coverage WHERE mode LIKE 'history%'")}
                 def unfinished(m):
@@ -116,8 +115,11 @@ class Worker:
                 for m in diverse(pending,int(os.getenv("ACTIVITY_HISTORY_MARKETS_PER_CYCLE","6"))):
                     n=backfill_market(store,http,m,max_pages=int(os.getenv("ACTIVITY_HISTORY_PAGES","10")),archive=archive)
                     if n:changed.add(m["market_key"])
+                for p in store.rows("SELECT venue,market_id,min(cutoff_ts) lo,max(cutoff_ts) hi FROM activity_episodes WHERE label IS NULL AND label_details LIKE '%horizon_not_mature%' AND cutoff_ts<=? GROUP BY venue,market_id",(time.time()-4800,)):
+                    store.mark_dirty(p["venue"],p["market_id"],p["lo"],p["hi"])
+                changed={r["venue"]+":"+r["market_id"] for r in store.rows("SELECT * FROM activity_dirty")}
                 if changed:
-                    recorded(store,"dataset",lambda:make_dataset(store,changed))
+                    recorded(store,"dataset",lambda:make_dataset(store,changed,incremental=True))
                     changed.clear()
                 reviewed=remote.execute("SELECT * FROM activity_reviews").fetchall()
                 if reviewed:

@@ -14,13 +14,16 @@ from .core import FEATURES, FEATURE_VERSION, LABEL_VERSION, PriceSeries, build_e
 MODEL_VERSION="activity-v1.3"
 
 
-def make_dataset(store, market_keys=None, now=None):
+def make_dataset(store, market_keys=None, now=None, incremental=False):
     now = now or time.time()
     markets = store.rows("SELECT * FROM activity_markets")
     count, labels = 0, 0
+    dirty={r["venue"]+":"+r["market_id"]:r for r in store.rows("SELECT * FROM activity_dirty")}
     for m in markets:
         if market_keys is not None and m["market_key"] not in market_keys:
             continue
+        window=dirty.get(m["market_key"])
+        if incremental and not window:continue
         trades = store.rows("SELECT * FROM activity_trades WHERE venue=? AND market_id=? ORDER BY ts,trade_id", (m["venue"],m["market_id"]))
         if not trades:
             continue
@@ -33,6 +36,8 @@ def make_dataset(store, market_keys=None, now=None):
         price_by_asset = {a: PriceSeries(p) for a,p in price_by_asset.items()}
         records = []
         for e in episodes:
+            if incremental and not window["start_ts"]-4800<=e["cutoff_ts"]<=window["end_ts"]+86400:
+                continue
             old=existing.get(e["episode_id"])
             if old:
                 previous=json.loads(old["features"])
@@ -45,6 +50,11 @@ def make_dataset(store, market_keys=None, now=None):
             records.append(e | dict(label=lab["label"], label_details=lab,
                                    family_id=f"{m['venue']}:{m['event_id'] or m['market_id']}",updated_at=now))
         count += store.put("activity_episodes",records)
+        store.con.execute("DELETE FROM activity_dirty WHERE venue=? AND market_id=?",(m["venue"],m["market_id"]))
+        store.con.commit()
+        open_minute=int(now//60)*60
+        pending=[t["ts"] for t in trades if t["ts"]>=open_minute]
+        if pending:store.mark_dirty(m["venue"],m["market_id"],open_minute,max(pending))
     return dict(episodes=count,labelled=labels)
 
 

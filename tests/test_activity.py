@@ -231,3 +231,27 @@ def test_dataset_cursor_exports_all_rows_with_same_cutoff_without_duplicates():
         if cursor is None:break
     assert ids==["0","1","2","3","4"]
     assert client.get("/activity/dataset",params={"cursor":"broken"}).status_code==422
+
+
+def test_incremental_processing_does_not_repopulate_evicted_ancient_episodes():
+    s=Store(":memory:");now=20000000;old=now-20*86400
+    s.put("activity_markets",[dict(market_key="polymarket:m",venue="polymarket",market_id="m",event_id="e",updated_at=now)])
+    s.put("activity_trades",[trade(i,old+i*60)|dict(source="fixture",updated_at=now) for i in range(30)])
+    s.mark_dirty("polymarket","m",old,old+1800)
+    assert make_dataset(s,now=now,incremental=True)["episodes"]==30
+    s.con.execute("DELETE FROM activity_episodes");s.con.commit()
+    s.put("activity_trades",[trade(100,now-3600)|dict(source="fixture",updated_at=now)])
+    s.mark_dirty("polymarket","m",now-3600,now-3600)
+    assert make_dataset(s,now=now,incremental=True)["episodes"]==1
+    assert len(s.rows("SELECT * FROM activity_episodes"))==1
+
+
+def test_incomplete_live_minute_is_processed_next_cycle_even_without_another_trade():
+    s=Store(":memory:")
+    s.put("activity_markets",[dict(market_key="polymarket:m",venue="polymarket",market_id="m",event_id="e",updated_at=12002)])
+    s.put("activity_trades",[trade(1,12001)|dict(source="fixture",updated_at=12002)])
+    s.mark_dirty("polymarket","m",12001,12001)
+    assert make_dataset(s,now=12002,incremental=True)["episodes"]==0
+    assert s.rows("SELECT * FROM activity_dirty")
+    assert make_dataset(s,now=12061,incremental=True)["episodes"]==1
+    assert not s.rows("SELECT * FROM activity_dirty")
