@@ -5,20 +5,23 @@ import os
 from pathlib import Path
 from .archive import Archive,import_parquet
 from .models import make_dataset,train,score
+from .metrics import refresh_metrics
 from .store import Store,remote_connection,hydrate
 from .venues import session,discover,backfill_market
 
 def main():
     p=argparse.ArgumentParser()
-    p.add_argument("command",choices=["discover","backfill","dataset","train","score","publish","restore","import-parquet","export"])
+    p.add_argument("command",choices=["discover","backfill","dataset","train","score","publish","restore","import-parquet","export","metrics"])
     p.add_argument("--root",default=os.getenv("ACTIVITY_DATA_DIR",".activity-data"))
     p.add_argument("--markets",type=int,default=30);p.add_argument("--pages",type=int,default=20)
     p.add_argument("--url");p.add_argument("--output",default="activity-training.jsonl")
     a=p.parse_args();s=Store(Path(a.root)/"activity.sqlite");http=session();archive=Archive(Path(a.root)/"raw")
-    if a.command in {"discover","publish","restore"}:
+    if a.command in {"discover","publish","restore","metrics"}:
         remote=remote_connection()
         try:
-            result=discover(remote,s,a.markets) if a.command=="discover" else s.mirror(remote) if a.command=="publish" else hydrate(s,remote)
+            if a.command=="metrics":
+                s.mirror(remote);result=refresh_metrics(s,remote,max_markets=a.markets)
+            else:result=discover(remote,s,a.markets) if a.command=="discover" else s.mirror(remote) if a.command=="publish" else hydrate(s,remote)
         finally:remote.close()
     elif a.command=="backfill":
         result={"trades":sum(backfill_market(s,http,m,a.pages,archive) for m in s.rows("SELECT * FROM activity_markets ORDER BY priority LIMIT ?",(a.markets,)))}

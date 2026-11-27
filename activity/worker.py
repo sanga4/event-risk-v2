@@ -11,6 +11,7 @@ import uuid
 
 from .archive import Archive, import_parquet
 from .models import MODEL_VERSION, make_dataset, score, train
+from .metrics import refresh_metrics
 from .store import Store, hydrate, remote_connection
 from .stream import BookStream
 from .venues import backfill_market, discover, is_live_market, session
@@ -93,6 +94,7 @@ class Worker:
                 poly=[m for m in live if m["venue"]=="polymarket"]
                 desired={str(a) for m in poly for a in json.loads(m["assets_json"])}
                 if self.stream and set(self.stream.assets)!=desired:
+                    store.put("activity_books",self.stream.drain(),ignore=True)
                     self.stream.close();self.stream=None
                 if self.stream is None and live:
                     if poly:
@@ -102,7 +104,7 @@ class Worker:
                     n=backfill_market(store,http,m,max_pages=5,archive=archive,mode="live")
                     if n:changed.add(m["market_key"])
                 if self.stream:
-                    snapshots=self.stream.snapshots()
+                    snapshots=self.stream.drain()+self.stream.snapshots()
                     store.put("activity_books",snapshots,ignore=True)
                 # Round robin resumable history. Completed partitions leave the queue.
                 coverage={r["coverage_id"]:r for r in store.rows("SELECT * FROM activity_coverage WHERE mode LIKE 'history%'")}
@@ -135,11 +137,13 @@ class Worker:
                     recorded(store,"train",lambda:train(store))
                     last_train=cycle
                 recorded(store,"score",lambda:score(store))
+                recorded(store,"risk_metrics",lambda:refresh_metrics(store,remote))
                 if cycle-last_archive>300:
                     recorded(store,"archive",lambda:archive.upload(store));last_archive=cycle
                 self.state=dict(status="running",cycle_finished=time.time(),cycles=cycles,
                       live_markets=len(live),catalog_markets=len(markets),pending_history=len(pending),
-                      stream=dict(status=self.stream.status,last_message=self.stream.last_message,gaps=self.stream.gaps,error=self.stream.error) if self.stream else None)
+                      stream=dict(status=self.stream.status,last_message=self.stream.last_message,gaps=self.stream.gaps,error=self.stream.error,
+                                  capture_dropped=self.stream.capture_dropped) if self.stream else None)
                 store.heartbeat(**self.state)
                 if cycle-last_publish>int(os.getenv("ACTIVITY_PUBLISH_SECONDS","120")):
                     recorded(store,"publish",lambda:store.mirror(remote));last_publish=cycle

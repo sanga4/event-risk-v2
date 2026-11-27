@@ -2,9 +2,9 @@ name: activity_checks
 on:
   push:
     branches: [main]
-    paths: ["activity/**", "web/activity.js", "tests/test_activity.py", "requirements.txt", ".github/workflows/activity_checks.yml"]
+    paths: ["activity/**", "web/activity.js", "tests/test_activity*.py", "requirements.txt", ".github/workflows/activity_checks.yml"]
   pull_request:
-    paths: ["activity/**", "web/activity.js", "tests/test_activity.py", "requirements.txt"]
+    paths: ["activity/**", "web/activity.js", "tests/test_activity*.py", "requirements.txt"]
   workflow_dispatch:
 jobs:
   test:

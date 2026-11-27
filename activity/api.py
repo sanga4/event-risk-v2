@@ -11,6 +11,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from .presentation import decorate,references,utc_time,venue_link
+from .metrics import DEFINITIONS,METRIC_VERSION
 
 
 def records(cur,sql,params=()):
@@ -23,6 +24,24 @@ def decode(row,fields):
     for f in fields:
         if isinstance(row.get(f),str):row[f]=json.loads(row[f])
     return row
+
+
+def metrics_ready(cur):
+    return bool(cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='activity_metrics'").fetchone()[0])
+
+
+def attach_metrics(cur,rows):
+    found={}
+    if rows and metrics_ready(cur):
+        for offset in range(0,len(rows),500):
+            part=rows[offset:offset+500]
+            for r in records(cur,"SELECT * FROM activity_metrics WHERE metric_version=? AND episode_id IN ("+",".join("?" for _ in part)+")",[METRIC_VERSION]+[r["episode_id"] for r in part]):
+                found[r["episode_id"]]=decode(r,["shock_details","liquidity_details"])
+    for row in rows:
+        metric=found.get(row["episode_id"])
+        if metric and metric["updated_at"]<(row.get("updated_at") or 0):metric=None
+        row["risk_metrics"]=metric or dict(metric_version=METRIC_VERSION,shock_percentile=None,shock_change=None,
+            shock_status="pending",shock_details={},liquidity_ratio=None,liquidity_status="pending",liquidity_details={},updated_at=None)
 
 
 class Review(BaseModel):
@@ -60,6 +79,17 @@ def install(app,db):
         if not ready(cur):return dict(items=[])
         return dict(items=[decode(r,["metrics"]) for r in records(cur,"SELECT model_id,model_type,status,dataset_hash,feature_version,metrics,artifact_sha,updated_at FROM activity_models ORDER BY updated_at DESC LIMIT 20")])
 
+    @router.get("/metrics")
+    def metric_status(cur=Depends(db)):
+        coverage=[];total=0
+        if ready(cur):
+            total=cur.execute("SELECT count(*) FROM activity_episodes").fetchone()[0]
+            if metrics_ready(cur):
+                coverage=records(cur,"""SELECT m.shock_status,m.liquidity_status,count(*) episodes,max(m.updated_at) computed_at
+                 FROM activity_metrics m JOIN activity_episodes e USING(episode_id)
+                 WHERE m.metric_version=? AND m.updated_at>=e.updated_at GROUP BY 1,2""",[METRIC_VERSION])
+        return dict(definitions=DEFINITIONS,coverage=coverage,episodes=total,pending=max(0,total-sum(r["episodes"] for r in coverage)))
+
     @router.get("/coverage")
     def coverage(q:str="",limit:int=Query(100,ge=1,le=1000),cur=Depends(db)):
         if not ready(cur):return dict(items=[],archives=[])
@@ -75,18 +105,25 @@ def install(app,db):
     def episodes(q:str="",venue:Literal["all","polymarket","kalshi"]="all",days:int=Query(365,ge=1,le=3650),
                  minimum:float=Query(0,ge=0,le=100),limit:int=Query(100,ge=1,le=500),
                  min_notional:float=Query(0,ge=0),
-                 sort:Literal["anomaly","recent"]="anomaly",cur=Depends(db)):
+                 sort:Literal["anomaly","recent","shock","liquidity"]="anomaly",
+                 min_shock:float=Query(0,ge=0,le=100),min_liquidity:float=Query(0,ge=0),cur=Depends(db)):
         if not ready(cur):return dict(items=[])
         model=cur.execute("SELECT model_id FROM activity_models ORDER BY updated_at DESC LIMIT 1").fetchone()
-        order="s.anomaly DESC NULLS LAST,e.notional DESC,e.cutoff_ts DESC" if sort=="anomaly" else "e.cutoff_ts DESC"
+        has_metrics=metrics_ready(cur)
+        metric_join=("LEFT JOIN activity_metrics rm ON rm.episode_id=e.episode_id AND rm.metric_version='"+METRIC_VERSION+"' AND rm.updated_at>=e.updated_at") if has_metrics else "LEFT JOIN (SELECT NULL::VARCHAR episode_id,NULL::DOUBLE shock_percentile,NULL::DOUBLE liquidity_ratio) rm ON false"
+        order={"anomaly":"s.anomaly DESC NULLS LAST,e.notional DESC,e.cutoff_ts DESC","recent":"e.cutoff_ts DESC",
+               "shock":"rm.shock_percentile DESC NULLS LAST,e.cutoff_ts DESC","liquidity":"rm.liquidity_ratio DESC NULLS LAST,e.cutoff_ts DESC"}[sort]
         sql=f"""SELECT e.episode_id,e.venue,e.market_id,e.asset_id,e.wallet,e.start_ts,e.cutoff_ts,e.direction,
             e.notional,e.n_fills,e.price,e.quality,e.features,e.label,e.label_details,m.title,
-            s.model_id,s.anomaly,s.repricing_score,s.forecast_status,s.reasons,m.assets_json
+            s.model_id,s.anomaly,s.repricing_score,s.forecast_status,s.reasons,m.assets_json,e.updated_at
           FROM activity_episodes e JOIN activity_markets m USING(venue,market_id)
           LEFT JOIN activity_scores s ON s.episode_id=e.episode_id AND s.model_id=?
+          {metric_join}
           WHERE lower(m.title) LIKE ? AND (?='all' OR e.venue=?) AND e.cutoff_ts>=?
-            AND (coalesce(s.anomaly,0)>=?) AND e.notional>=? ORDER BY {order} LIMIT ?"""
-        rows=records(cur,sql,[model[0] if model else "",f"%{q.lower()}%",venue,venue,time.time()-days*86400,minimum,min_notional,limit])
+            AND (coalesce(s.anomaly,0)>=?) AND e.notional>=?
+            AND (?=0 OR rm.shock_percentile>=?) AND (?=0 OR rm.liquidity_ratio>=?) ORDER BY {order} LIMIT ?"""
+        rows=records(cur,sql,[model[0] if model else "",f"%{q.lower()}%",venue,venue,time.time()-days*86400,minimum,min_notional,min_shock,min_shock,min_liquidity,min_liquidity,limit])
+        attach_metrics(cur,rows)
         refs=references(cur,rows)
         for r in rows:
             decorate(r,refs.get((r["venue"],r["market_id"])),r.pop("assets_json"))
@@ -99,6 +136,7 @@ def install(app,db):
         rows=records(cur,"SELECT e.*,m.title,m.event_id,m.assets_json FROM activity_episodes e JOIN activity_markets m USING(venue,market_id) WHERE episode_id=?",[episode_id])
         if not rows:raise HTTPException(404,"episode not found")
         e=decode(rows[0],["features","quality","label_details"])
+        attach_metrics(cur,[e])
         ref=references(cur,[e]).get((e["venue"],e["market_id"]),{})
         decorate(e,ref,e.pop("assets_json"))
         e["contract_url"]=venue_link(e["venue"],e["market_id"],ref,e["event_id"])
@@ -153,6 +191,7 @@ def install(app,db):
         next_cursor=base64.urlsafe_b64encode(json.dumps([rows[-1]["cutoff_ts"],rows[-1]["episode_id"]]).encode()).decode().rstrip("=") if more else None
         refs=references(cur,rows)
         for r in rows:decorate(r,refs.get((r["venue"],r["market_id"])))
+        attach_metrics(cur,rows)
         return dict(items=[decode(r,["features","quality","label_details"]) for r in rows],next_cursor=next_cursor,
                     target="Observed persistent repricing; no inferred insider ground truth")
 

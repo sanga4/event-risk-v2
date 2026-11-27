@@ -14,7 +14,7 @@ import weakref
 
 SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
 TABLES = ["activity_markets", "activity_trades", "activity_books", "activity_coverage", "activity_episodes",
-          "activity_models", "activity_scores", "activity_runs", "activity_heartbeat", "activity_archive"]
+          "activity_models", "activity_scores", "activity_runs", "activity_heartbeat", "activity_archive", "activity_metrics"]
 _prepared=weakref.WeakKeyDictionary()
 
 
@@ -44,6 +44,7 @@ class Store:
          CREATE INDEX IF NOT EXISTS activity_episode_time ON activity_episodes(cutoff_ts);
          CREATE TABLE IF NOT EXISTS mirror_state (name TEXT PRIMARY KEY, watermark REAL);
          CREATE TABLE IF NOT EXISTS activity_dirty (venue TEXT,market_id TEXT,start_ts REAL,end_ts REAL,PRIMARY KEY(venue,market_id));
+         CREATE TABLE IF NOT EXISTS activity_metric_progress (venue TEXT,market_id TEXT,signature TEXT,updated_at REAL,PRIMARY KEY(venue,market_id));
         """)
         self.con.commit()
 
@@ -80,7 +81,7 @@ class Store:
         row=self.con.execute("SELECT watermark FROM mirror_state WHERE name='motherduck'").fetchone()
         if not row:return {}
         watermark=row[0];counts={}
-        limits={"activity_trades":(int(os.getenv("ACTIVITY_HOT_TRADES","200000")),"ts"),
+        limits={"activity_metrics":(75000,"updated_at"),"activity_trades":(int(os.getenv("ACTIVITY_HOT_TRADES","200000")),"ts"),
                 "activity_episodes":(int(os.getenv("ACTIVITY_HOT_EPISODES","75000")),"cutoff_ts"),
                 "activity_scores":(150000,"updated_at"),"activity_books":(20000,"ts")}
         for table,(limit,column) in limits.items():
@@ -132,7 +133,7 @@ def hydrate(store, remote):
     for table in TABLES + ["activity_reviews"]:
         if store.con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
             continue
-        limits={"activity_trades":(int(os.getenv("ACTIVITY_HOT_TRADES","200000")),"ts"),
+        limits={"activity_metrics":(75000,"updated_at"),"activity_trades":(int(os.getenv("ACTIVITY_HOT_TRADES","200000")),"ts"),
                 "activity_episodes":(int(os.getenv("ACTIVITY_HOT_EPISODES","75000")),"cutoff_ts"),
                 "activity_scores":(150000,"updated_at"),"activity_books":(20000,"ts"),"activity_models":(5,"updated_at")}
         bounded=limits.get(table) if os.getenv("ACTIVITY_WORKER")=="1" else None

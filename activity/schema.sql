@@ -36,3 +36,7 @@ CREATE TABLE IF NOT EXISTS activity_heartbeat (
 CREATE TABLE IF NOT EXISTS activity_archive (
  archive_id VARCHAR PRIMARY KEY, source VARCHAR, uri VARCHAR, sha256 VARCHAR,
  size_bytes BIGINT, rows_seen BIGINT, state VARCHAR, updated_at DOUBLE);
+CREATE TABLE IF NOT EXISTS activity_metrics (
+ episode_id VARCHAR PRIMARY KEY, venue VARCHAR, market_id VARCHAR, metric_version VARCHAR,
+ shock_percentile DOUBLE, shock_change DOUBLE, shock_status VARCHAR, shock_details VARCHAR,
+ liquidity_ratio DOUBLE, liquidity_status VARCHAR, liquidity_details VARCHAR, updated_at DOUBLE);
