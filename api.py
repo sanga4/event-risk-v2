@@ -83,7 +83,7 @@ LINK_DAMPING = 0.5  # share of an entity's shock passed to a linked entity, x th
 MATCH_STATUSES = ("unmatched", "unparsed", "linked", "merged")
 
 def require_key(request: Request, x_api_key: str | None = Header(None)):
-    if request.url.path == "/" or request.url.path.startswith("/excel/"):
+    if request.url.path in {"/", "/activity-ui.js"} or request.url.path.startswith("/excel/"):
         return  # the web page and Excel add-in files are public; their data calls are not
     if API_KEYS and x_api_key not in API_KEYS:
         raise HTTPException(401, "missing or invalid X-API-Key")
@@ -112,6 +112,13 @@ def db():
     cur.execute("SET TimeZone = 'UTC'")
     try: yield cur
     finally: cur.close()
+
+from activity.api import install as install_activity
+install_activity(app, db)
+
+@app.get("/activity-ui.js", include_in_schema=False)
+def activity_ui():
+    return FileResponse(Path(__file__).parent / "web" / "activity.js", media_type="text/javascript")
 
 IncludeClosed = Query(False, description="Include closed items: no price in the last 7 days (resolved / delisted). Default: live only.")
 

@@ -1,5 +1,10 @@
 # event_risk — project context
 
+## Unusual activity (2026-11-26)
+- `activity/` adds a separate continuous research worker, persistent SQLite spool, original-message S3 archive, public Polymarket/Kalshi execution recovery, live Polymarket book recording, episode features, automatic persistent-repricing labels, model training/scoring and authenticated `/activity` endpoints. See `activity/README.md` for targets, commands and limitations.
+- `launch.py` selects `activity.service:app` only when `ACTIVITY_WORKER=1`; otherwise it starts the existing API. Worker Railway service is `activity-worker`, volume `/data`, bucket `activity-archive`, analytical tables `activity_*` in V2. Existing graph/price jobs are separate.
+- The Unusual activity tab shows episode evidence, outcome labels, manual review labels, model metrics, coverage and data export. Models are real-data research candidates, not insider-status classifiers. Missing historical books/news remain unavailable. Features exclude future data; temporal evaluation uses an 80-minute embargo. Keep synthetic fixtures exclusively in tests.
+
 ## V2 database isolation (2026-11-15)
 - This checkout defaults to `DB=md:geo_odds_v2` in `collector.py`, `.env.example`, local `.env` and all four GitHub workflows. The source `geo_odds` is an attached read-only share; V2 has an independent writable copy of its existing data. It does not synchronize subsequent changes from the source.
 - A direct clone failed because the source's seven-day snapshot retention is incompatible with the free plan. The copy was created by `CREATE DATABASE geo_odds_v2`, then `COPY FROM DATABASE geo_odds (OVERWRITE) TO geo_odds_v2` while the destination was empty, retaining its free-plan settings. `schema.sql` has been applied in V2 to install the application's views and graph macros (macros were absent from the source share).

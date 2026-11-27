@@ -1,0 +1,105 @@
+"""Durable local spool plus batched analytical replication into MotherDuck.
+
+The worker is the single writer of its SQLite spool on a persistent volume.
+Books and raw feed history live in the archive; only selected snapshots are mirrored.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import sqlite3
+import time
+
+SCHEMA = (Path(__file__).parent / "schema.sql").read_text()
+TABLES = ["activity_markets", "activity_trades", "activity_books", "activity_coverage", "activity_episodes",
+          "activity_models", "activity_scores", "activity_runs", "activity_heartbeat", "activity_archive"]
+
+
+class Store:
+    def __init__(self, path):
+        self.path = str(path)
+        if self.path != ":memory:":
+            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.con = sqlite3.connect(self.path, timeout=30)
+        self.con.row_factory = sqlite3.Row
+        self.con.execute("PRAGMA journal_mode=WAL")
+        self.con.executescript(SCHEMA)
+        self.con.executescript("""
+         CREATE INDEX IF NOT EXISTS activity_trade_market_time ON activity_trades(venue,market_id,ts);
+         CREATE INDEX IF NOT EXISTS activity_book_market_time ON activity_books(venue,market_id,ts);
+         CREATE INDEX IF NOT EXISTS activity_episode_time ON activity_episodes(cutoff_ts);
+         CREATE TABLE IF NOT EXISTS mirror_state (name TEXT PRIMARY KEY, watermark REAL);
+        """)
+        self.con.commit()
+
+    def rows(self, sql, params=()):
+        return [dict(r) for r in self.con.execute(sql, params).fetchall()]
+
+    def put(self, table, rows, ignore=False):
+        if table not in TABLES + ["activity_reviews"]:
+            raise ValueError("unknown activity table")
+        if not rows:
+            return 0
+        cols = list(rows[0])
+        known = {r[1] for r in self.con.execute(f"PRAGMA table_info({table})")}
+        if not set(cols) <= known:
+            raise ValueError("unknown columns")
+        statement = f"INSERT OR {'IGNORE' if ignore else 'REPLACE'} INTO {table} ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})"
+        before = self.con.total_changes
+        self.con.executemany(statement, [[json.dumps(r.get(c), sort_keys=True) if isinstance(r.get(c), (dict, list)) else r.get(c) for c in cols] for r in rows])
+        self.con.commit()
+        return self.con.total_changes - before
+
+    def heartbeat(self, **details):
+        self.put("activity_heartbeat", [dict(worker_id="activity", details=details, updated_at=time.time())])
+
+    def mirror(self, remote):
+        """Publish committed local changes atomically per batch; retry safely after interruption."""
+        import pyarrow as pa
+        remote.execute(SCHEMA)
+        watermark = self.con.execute("SELECT watermark FROM mirror_state WHERE name='motherduck'").fetchone()
+        since = watermark[0] if watermark else 0
+        until = time.time()
+        counts = {}
+        for table in TABLES:
+            # Depth archive remains local/S3; mirror a bounded recent snapshot population.
+            extra = " AND ts >= ?" if table == "activity_books" else ""
+            params = (since, until, until - 86400) if extra else (since, until)
+            rows = self.rows(f"SELECT * FROM {table} WHERE updated_at > ? AND updated_at <= ?{extra}", params)
+            counts[table] = len(rows)
+            for i in range(0, len(rows), 5000):
+                batch = rows[i:i+5000]
+                desc = {r[0]: r[1] for r in remote.execute(f"DESCRIBE {table}").fetchall()}
+                types = {"VARCHAR": pa.string(), "DOUBLE": pa.float64(), "INTEGER": pa.int32(), "BIGINT": pa.int64()}
+                schema = pa.schema([(c, types.get(desc[c], pa.string())) for c in batch[0]])
+                remote.register("activity_batch", pa.Table.from_pylist(batch, schema=schema))
+                try:
+                    remote.execute(f"INSERT OR REPLACE INTO {table} BY NAME SELECT * FROM activity_batch")
+                finally:
+                    remote.unregister("activity_batch")
+        self.con.execute("INSERT OR REPLACE INTO mirror_state VALUES ('motherduck',?)", (until,))
+        self.con.commit()
+        return counts
+
+
+def remote_connection():
+    import duckdb
+    from collector import DB
+    return duckdb.connect(DB)
+
+
+def hydrate(store, remote):
+    """Restore analytical history after volume replacement without executing model artifacts."""
+    remote.execute(SCHEMA)
+    counts = {}
+    for table in TABLES + ["activity_reviews"]:
+        if store.con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]:
+            continue
+        cursor = remote.execute(f"SELECT * FROM {table}")
+        cols = [d[0] for d in cursor.description]
+        total = 0
+        while batch := cursor.fetchmany(5000):
+            total += store.put(table, [dict(zip(cols, r)) for r in batch], ignore=True)
+        counts[table] = total
+    return counts

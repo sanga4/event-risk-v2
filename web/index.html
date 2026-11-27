@@ -243,6 +243,28 @@
   table.rungs tr.closed td { color: var(--muted); }
   table.rungs tr.head td:first-child::before { content: "★ "; color: var(--question); }
   .tag { display: inline-block; font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--axis); color: var(--ink-2); }
+  #activity { display:none; min-height:0; grid-template-columns:minmax(0,1fr) 420px; }
+  body > header { flex-wrap:wrap; }
+  body > header > nav { flex-wrap:wrap; min-width:0; }
+  body > header > nav button { white-space:nowrap; }
+  body.activity main, body.activity .explore-only, body.activity #about { display:none; }
+  body.activity #activity { display:grid; }
+  #ac-main { padding:18px 22px; overflow:auto; min-width:0; }
+  #ac-main > header { padding:0 0 12px; flex-wrap:wrap; }
+  #ac-main h2 { margin:0; font-size:19px; }
+  #ac-main > header p { flex:1; color:var(--muted); margin:0; }
+  #ac-detail { padding:18px; border-left:1px solid var(--hairline); overflow:auto; display:block; }
+  #ac-detail h2 { font-size:18px; } #ac-detail h3 { margin-top:22px; font-size:14px; }
+  .ac-controls { display:flex; flex-wrap:wrap; gap:8px; margin:16px 0 8px; }
+  #ac-search { flex:1; min-width:180px; } #ac-content { overflow:auto; }
+  #ac-content tr[data-ac-episode] { cursor:pointer; } #ac-content tr[data-ac-episode]:hover { background:var(--hover); }
+  .ac-card { border:1px solid var(--hairline); padding:14px; border-radius:8px; margin:12px 0; }
+  #ac-detail pre,.ac-card pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:12px; }
+  #ac-detail dl,.ac-card dl { display:grid; grid-template-columns:1fr 1.2fr; gap:8px; font-size:12px; }
+  #ac-detail dt,.ac-card dt { color:var(--muted); } #ac-detail dd,.ac-card dd { margin:0; }
+  #ac-review { display:grid; gap:8px; } #ac-review textarea { font:inherit; background:var(--surface); color:var(--ink); border:1px solid var(--axis); padding:8px; }
+  .ac-break { overflow-wrap:anywhere; }
+  @media(max-width:1000px) { #activity { grid-template-columns:1fr; overflow:auto; } #ac-main,#ac-detail { overflow:visible; } #ac-detail { border-left:0; border-top:1px solid var(--hairline); } }
 </style>
 </head>
 <body>
@@ -257,6 +279,7 @@
     <button role="tab" data-view="issuers">Issuer Dashboard</button>
     <button role="tab" data-view="macro">Macro Dashboard</button>
     <button role="tab" data-view="research">Factor research</button>
+    <button role="tab" data-view="activity">Unusual activity</button>
   </nav>
   <label class="explore-only">Depth <select id="depth"><option selected>1</option><option>2</option></select></label>
 </header>
@@ -810,6 +833,7 @@ for p in top["propositions"]:
 </section>
 <section id="issuers-board" class="board"></section>
 <section id="macro-board" class="board"></section>
+<section id="activity"></section>
 <section id="research">
   <aside id="rs-controls" aria-label="Research controls">
     <label>Factor<input id="rs-search" type="search" placeholder="Search factors (yield, Brent, jet fuel…)"></label>
@@ -1180,11 +1204,13 @@ document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
   document.body.classList.toggle("movers", b.dataset.view === "movers");
   document.body.classList.toggle("issuers", b.dataset.view === "issuers");
   document.body.classList.toggle("macro", b.dataset.view === "macro");
+  document.body.classList.toggle("activity", b.dataset.view === "activity");
   if (b.dataset.view === "research") Research.open();
   if (b.dataset.view === "gics") Gics.open();
   if (b.dataset.view === "movers") Movers.open();
   if (b.dataset.view === "issuers") IssuerBoard.open();
   if (b.dataset.view === "macro") MacroBoard.open();
+  if (b.dataset.view === "activity") Activity.open();
   if (b.dataset.view === "explore") network.redraw();
 });
 // links like <a data-open="api"> switch to that top-level view
@@ -2014,5 +2040,6 @@ const Movers = (() => {
   return { open() { if (st.opened) return; st.opened = true; wire(); load().catch(fail); } };
 })();
 </script>
+<script src="/activity-ui.js"></script>
 </body>
 </html>

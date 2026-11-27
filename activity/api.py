@@ -1,0 +1,120 @@
+"""Activity API: existing application authentication applies to every route."""
+from __future__ import annotations
+
+import json
+import time
+import uuid
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+
+def records(cur,sql,params=()):
+    cur.execute(sql,params)
+    cols=[d[0] for d in cur.description]
+    return [dict(zip(cols,r)) for r in cur.fetchall()]
+
+
+def decode(row,fields):
+    for f in fields:
+        if isinstance(row.get(f),str):row[f]=json.loads(row[f])
+    return row
+
+
+class Review(BaseModel):
+    label: Literal["worth_reviewing","public_information","inconclusive","external_finding"]
+    note: str=Field(default="",max_length=4000)
+    evidence_url: str=Field(default="",max_length=2000)
+    reviewer: str=Field(default="analyst",max_length=100)
+
+
+def install(app,db):
+    router=APIRouter(prefix="/activity",tags=["Unusual activity"])
+
+    def ready(cur):
+        return cur.execute("SELECT count(*) FROM information_schema.tables WHERE table_name='activity_episodes'").fetchone()[0]>0
+
+    @router.get("/status")
+    def status(cur=Depends(db)):
+        if not ready(cur):return dict(initialized=False,status="waiting_for_worker",counts={})
+        counts={name:cur.execute(f"SELECT count(*) FROM activity_{name}").fetchone()[0]
+                for name in ("markets","trades","books","episodes","models","reviews")}
+        labels=cur.execute("SELECT count(*),sum(CASE WHEN label=1 THEN 1 ELSE 0 END) FROM activity_episodes WHERE label IS NOT NULL").fetchone()
+        counts.update(labelled=labels[0],positive_labels=labels[1] or 0)
+        hb=records(cur,"SELECT * FROM activity_heartbeat ORDER BY updated_at DESC LIMIT 1")
+        heartbeat=decode(hb[0],["details"]) if hb else None
+        age=time.time()-heartbeat["updated_at"] if heartbeat else None
+        coverage=records(cur,"SELECT venue,mode,state,count(*) markets FROM activity_coverage GROUP BY ALL ORDER BY venue,mode,state")
+        runs=[decode(r,["stats"]) for r in records(cur,"SELECT * FROM activity_runs ORDER BY started_at DESC LIMIT 12")]
+        return dict(initialized=True,status="running" if age is not None and age<600 else "stale_or_starting",
+                    heartbeat=heartbeat,heartbeat_age_seconds=age,counts=counts,coverage=coverage,runs=runs,
+                    interpretation="Anomaly is a training-population percentile, not probability of insider trading. Repricing scores are experimental and uncalibrated.",
+                    news_coverage="not collected",historical_depth="Only actual imported or captured books; no reconstructed history from trades alone.")
+
+    @router.get("/models")
+    def models(cur=Depends(db)):
+        if not ready(cur):return dict(items=[])
+        return dict(items=[decode(r,["metrics"]) for r in records(cur,"SELECT model_id,model_type,status,dataset_hash,feature_version,metrics,artifact_sha,updated_at FROM activity_models ORDER BY updated_at DESC LIMIT 20")])
+
+    @router.get("/coverage")
+    def coverage(q:str="",limit:int=Query(100,ge=1,le=1000),cur=Depends(db)):
+        if not ready(cur):return dict(items=[],archives=[])
+        items=records(cur,"""SELECT m.*,c.mode,c.state,c.pages,c.rows_seen,c.first_ts,c.last_ts,c.error,c.updated_at AS coverage_updated
+               FROM activity_markets m LEFT JOIN activity_coverage c USING(venue,market_id)
+               WHERE lower(m.title) LIKE ? ORDER BY m.priority,m.title,c.mode LIMIT ?""",[f"%{q.lower()}%",limit])
+        return dict(items=items,archives=records(cur,"SELECT * FROM activity_archive ORDER BY updated_at DESC LIMIT 20"))
+
+    @router.get("/episodes")
+    def episodes(q:str="",venue:Literal["all","polymarket","kalshi"]="all",days:int=Query(365,ge=1,le=3650),
+                 minimum:float=Query(0,ge=0,le=100),limit:int=Query(100,ge=1,le=500),
+                 sort:Literal["anomaly","recent"]="anomaly",cur=Depends(db)):
+        if not ready(cur):return dict(items=[])
+        model=cur.execute("SELECT model_id FROM activity_models ORDER BY updated_at DESC LIMIT 1").fetchone()
+        order="s.anomaly DESC NULLS LAST,e.cutoff_ts DESC" if sort=="anomaly" else "e.cutoff_ts DESC"
+        sql=f"""SELECT e.episode_id,e.venue,e.market_id,e.asset_id,e.wallet,e.start_ts,e.cutoff_ts,e.direction,
+            e.notional,e.n_fills,e.price,e.quality,e.label,e.label_details,m.title,
+            s.model_id,s.anomaly,s.repricing_score,s.forecast_status,s.reasons,m.assets_json
+          FROM activity_episodes e JOIN activity_markets m USING(venue,market_id)
+          LEFT JOIN activity_scores s ON s.episode_id=e.episode_id AND s.model_id=?
+          WHERE lower(m.title) LIKE ? AND (?='all' OR e.venue=?) AND e.cutoff_ts>=?
+            AND (coalesce(s.anomaly,0)>=?) ORDER BY {order} LIMIT ?"""
+        rows=records(cur,sql,[model[0] if model else "",f"%{q.lower()}%",venue,venue,time.time()-days*86400,minimum,limit])
+        for r in rows:
+            assets=json.loads(r.pop("assets_json") or "[]")
+            r["outcome"]="YES" if r["asset_id"]=="YES" else "Yes" if assets and r["asset_id"]==str(assets[0]) else "No" if len(assets)>1 and r["asset_id"]==str(assets[1]) else r["asset_id"]
+        return dict(items=[decode(r,["quality","label_details","reasons"]) for r in rows],model_id=model[0] if model else None)
+
+    @router.get("/episodes/{episode_id}")
+    def detail(episode_id:str,cur=Depends(db)):
+        if not ready(cur):raise HTTPException(404,"activity not initialized")
+        rows=records(cur,"SELECT e.*,m.title,m.event_id FROM activity_episodes e JOIN activity_markets m USING(venue,market_id) WHERE episode_id=?",[episode_id])
+        if not rows:raise HTTPException(404,"episode not found")
+        e=decode(rows[0],["features","quality","label_details"])
+        trades=records(cur,"SELECT * FROM activity_trades WHERE venue=? AND market_id=? AND asset_id=? AND ts BETWEEN ? AND ? ORDER BY ts LIMIT 1000",
+                       [e["venue"],e["market_id"],e["asset_id"],e["start_ts"]-300,e["cutoff_ts"]+4800])
+        scores=[decode(r,["reasons"]) for r in records(cur,"SELECT * FROM activity_scores WHERE episode_id=? ORDER BY updated_at DESC LIMIT 5",[episode_id])]
+        reviews=records(cur,"SELECT * FROM activity_reviews WHERE episode_id=? ORDER BY updated_at DESC",[episode_id])
+        return dict(episode=e,trades=trades,scores=scores,reviews=reviews,
+                    market_node=f"mkt:{e['venue']}:{e['market_id']}")
+
+    @router.post("/episodes/{episode_id}/reviews")
+    def review(episode_id:str,body:Review,cur=Depends(db)):
+        if not ready(cur) or not cur.execute("SELECT 1 FROM activity_episodes WHERE episode_id=?",[episode_id]).fetchone():
+            raise HTTPException(404,"episode not found")
+        if body.evidence_url and not body.evidence_url.startswith(("https://","http://")):
+            raise HTTPException(422,"evidence URL must be http or https")
+        if body.label=="external_finding" and not body.evidence_url:
+            raise HTTPException(422,"external findings require an evidence URL")
+        rid=uuid.uuid4().hex
+        cur.execute("INSERT INTO activity_reviews VALUES (?,?,?,?,?,?,?)",[rid,episode_id,body.label,body.note,body.evidence_url,body.reviewer,time.time()])
+        return dict(review_id=rid,episode_id=episode_id,label=body.label)
+
+    @router.get("/dataset")
+    def dataset(limit:int=Query(1000,ge=1,le=100000),cur=Depends(db)):
+        if not ready(cur):return dict(items=[])
+        return dict(items=[decode(r,["features","quality","label_details"]) for r in records(cur,
+                    "SELECT * FROM activity_episodes ORDER BY cutoff_ts LIMIT ?",[limit])],
+                    target="Observed persistent repricing; no inferred insider ground truth")
+
+    app.include_router(router)
