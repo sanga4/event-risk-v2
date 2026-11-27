@@ -6,7 +6,7 @@ import pytest
 from fastapi import FastAPI,Depends,Header,HTTPException
 from fastapi.testclient import TestClient
 
-from activity.metrics import ShockHistory,calculate,liquidity,refresh_metrics,METRIC_VERSION,MAX_PRICE_AGE
+from activity.metrics import ShockHistory,calculate,liquidity,refresh_metrics,metric_queue,metric_batches,METRIC_VERSION,MAX_PRICE_AGE
 from activity.store import Store
 from activity.api import install
 from activity.stream import BookStream
@@ -225,3 +225,20 @@ def test_metric_sorting_and_thresholds_apply_before_page_limit():
     assert [r["episode_id"] for r in client.get("/activity/episodes?min_shock=90").json()["items"]]==["second"]
     assert [r["episode_id"] for r in client.get("/activity/episodes?min_liquidity=1").json()["items"]]==[e["episode_id"]]
     s.con.close();remote.close()
+
+
+def test_queue_keeps_live_refresh_and_historical_backfill_moving_together():
+    historical=[(dict(market_id=str(i),tn=i,latest=100),"signature",None) for i in range(20)]
+    live=[(dict(market_id="live"+str(i),tn=100,latest=200),"signature",dict(updated_at=i)) for i in range(20)]
+    queue=metric_queue(historical+live)
+    assert len(queue)==40 and len({r[0]["market_id"] for r in queue})==40
+    assert sum(r[2] is None for r in queue[:10])==5
+    assert [r[0]["market_id"] for r in queue[:5]]==["live"+str(i) for i in range(5)]
+    assert [r[0]["tn"] for r in queue[5:10]]==[19,18,17,16,15]
+
+
+def test_large_partitions_are_isolated_to_bound_backfill_memory():
+    queue=[(dict(n=n,tn=n),"signature",None) for n in [10,30000,20000,10,10]]
+    batches=list(metric_batches(queue))
+    assert [len(b) for b in batches]==[1,1,1,2]
+    assert [r for b in batches for r in b]==queue

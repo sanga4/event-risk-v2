@@ -159,6 +159,27 @@ def calculate(episodes,trades,books):
     return result
 
 
+def metric_queue(pending):
+    """Share each batch between live refreshes and untouched history; favor rich history first."""
+    history=sorted((x for x in pending if not x[2]),key=lambda x:(-(x[0].get("tn") or 0),-x[0]["latest"]))
+    changed=sorted((x for x in pending if x[2]),key=lambda x:x[2]["updated_at"])
+    result=[]
+    for offset in range(0,max(len(history),len(changed)),5):
+        result.extend(changed[offset:offset+5]);result.extend(history[offset:offset+5])
+    return result
+
+
+def metric_batches(queue):
+    """Bound aggregate source memory; a large market is loaded on its own."""
+    part=[];size=0
+    for item in queue:
+        c=item[0];rows=2*c.get("n",0)+(c.get("tn") or 0)+(c.get("bn") or 0)
+        if part and (len(part)>=10 or size+rows>50000):
+            yield part;part=[];size=0
+        part.append(item);size+=rows
+    if part:yield part
+
+
 def refresh_metrics(store,remote,max_markets=100,budget_seconds=30):
     """Resumable, bounded backfill from FULL published history, not the compacted worker cache."""
     started=time.monotonic();now=time.time()
@@ -174,12 +195,10 @@ def refresh_metrics(store,remote,max_markets=100,budget_seconds=30):
         signature=digest([METRIC_VERSION,c])
         old=progress.get((c["venue"],c["market_id"]))
         if not old or signature!=old["signature"]:pending.append((c,signature,old))
-    # Resume untouched historical partitions before repeatedly busy markets.
-    pending.sort(key=lambda x:(x[2]["updated_at"] if x[2] else 0,-x[0]["latest"]))
+    pending=metric_queue(pending)
     done=rows=0
-    for offset in range(0,min(len(pending),max_markets),10):
+    for part in metric_batches(pending[:max_markets]):
         if done and time.monotonic()-started>=budget_seconds:break
-        part=pending[offset:min(offset+10,max_markets)]
         predicate="(venue,market_id) IN ("+",".join("(?,?)" for _ in part)+")"
         params=[v for c,_,_ in part for v in (c["venue"],c["market_id"])]
         groups={name:defaultdict(list) for name in ("episodes","trades","books","metrics")}

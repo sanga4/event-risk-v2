@@ -102,6 +102,10 @@ forecast inputs or repricing labels. The worker computes them from full publishe
 MotherDuck history, rather than its bounded hot trade cache. Results persist in
 `activity_metrics`. Market fingerprints include execution/book/episode row counts and
 update times. Batches retry safely; local checkpoints advance only after publication.
+Each batch shares capacity between changed partitions (oldest refresh first) and
+untouched history (largest captured execution populations first), so live updates and
+historical backfill both continue to progress.
+Source row estimates bound batch memory; a large market is loaded on its own.
 An episode updated after its metric was computed appears pending until recalculated.
 The spool retains 75k metric rows; the complete published history stays in MotherDuck.
 
