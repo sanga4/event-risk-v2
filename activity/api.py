@@ -68,18 +68,19 @@ def install(app,db):
     @router.get("/episodes")
     def episodes(q:str="",venue:Literal["all","polymarket","kalshi"]="all",days:int=Query(365,ge=1,le=3650),
                  minimum:float=Query(0,ge=0,le=100),limit:int=Query(100,ge=1,le=500),
+                 min_notional:float=Query(0,ge=0),
                  sort:Literal["anomaly","recent"]="anomaly",cur=Depends(db)):
         if not ready(cur):return dict(items=[])
         model=cur.execute("SELECT model_id FROM activity_models ORDER BY updated_at DESC LIMIT 1").fetchone()
-        order="s.anomaly DESC NULLS LAST,e.cutoff_ts DESC" if sort=="anomaly" else "e.cutoff_ts DESC"
+        order="s.anomaly DESC NULLS LAST,e.notional DESC,e.cutoff_ts DESC" if sort=="anomaly" else "e.cutoff_ts DESC"
         sql=f"""SELECT e.episode_id,e.venue,e.market_id,e.asset_id,e.wallet,e.start_ts,e.cutoff_ts,e.direction,
             e.notional,e.n_fills,e.price,e.quality,e.label,e.label_details,m.title,
             s.model_id,s.anomaly,s.repricing_score,s.forecast_status,s.reasons,m.assets_json
           FROM activity_episodes e JOIN activity_markets m USING(venue,market_id)
           LEFT JOIN activity_scores s ON s.episode_id=e.episode_id AND s.model_id=?
           WHERE lower(m.title) LIKE ? AND (?='all' OR e.venue=?) AND e.cutoff_ts>=?
-            AND (coalesce(s.anomaly,0)>=?) ORDER BY {order} LIMIT ?"""
-        rows=records(cur,sql,[model[0] if model else "",f"%{q.lower()}%",venue,venue,time.time()-days*86400,minimum,limit])
+            AND (coalesce(s.anomaly,0)>=?) AND e.notional>=? ORDER BY {order} LIMIT ?"""
+        rows=records(cur,sql,[model[0] if model else "",f"%{q.lower()}%",venue,venue,time.time()-days*86400,minimum,min_notional,limit])
         for r in rows:
             assets=json.loads(r.pop("assets_json") or "[]")
             r["outcome"]="YES" if r["asset_id"]=="YES" else "Yes" if assets and r["asset_id"]==str(assets[0]) else "No" if len(assets)>1 and r["asset_id"]==str(assets[1]) else r["asset_id"]

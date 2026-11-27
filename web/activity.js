@@ -13,12 +13,12 @@ const Activity = (() => {
       <p id="ac-status" role="status">Loading activity data…</p><div id="ac-counts" class="rs-tiles"></div>
       <div class="ac-controls"><input id="ac-search" placeholder="Search markets, e.g. Jensen" aria-label="Search activity markets"><select id="ac-venue" aria-label="Venue"><option value="all">Both venues</option><option>polymarket</option><option>kalshi</option></select>
       <select id="ac-sort" aria-label="Order"><option value="anomaly">Most unusual</option><option value="recent">Most recent</option></select>
-      <label>Min percentile <input id="ac-min" type="number" value="0" min="0" max="100" style="width:65px"></label></div>
+      <label>Min percentile <input id="ac-min" type="number" value="0" min="0" max="100" style="width:65px"></label><label>Min executed $ <input id="ac-notional" type="number" value="1000" min="0" style="width:90px"></label></div>
       <div class="tabs" id="ac-tabs"><button data-ac-tab="episodes" aria-selected="true">Episodes</button><button data-ac-tab="models">Model results</button><button data-ac-tab="coverage">Data coverage</button><button data-ac-tab="dataset">Training data</button></div><div id="ac-content"></div>
       <p class="note">Anomaly scores are percentiles within the captured training population. Repricing forecasts are experimental, uncalibrated estimates. Review labels are recorded separately. Historical depth and public-news coverage are shown when available.</p></div>
       <aside id="ac-detail"><p class="note">Select an episode to inspect its evidence.</p></aside>`;
     el("ac-refresh").onclick = refresh;
-    for (const id of ["ac-search","ac-venue","ac-sort","ac-min"]) el(id).onchange = () => loadTab("episodes");
+    for (const id of ["ac-search","ac-venue","ac-sort","ac-min","ac-notional"]) el(id).onchange = () => loadTab("episodes");
     el("ac-tabs").onclick = e => { const b=e.target.closest("[data-ac-tab]"); if(b) loadTab(b.dataset.acTab); };
     el("ac-content").onclick = e => {const r=e.target.closest("[data-ac-episode]");if(r) detail(r.dataset.acEpisode);};
   }
@@ -37,7 +37,7 @@ const Activity = (() => {
     el("ac-content").innerHTML='<p class="note">Loading…</p>';
     try {
       if(tab==="episodes") {
-        const d=await api("/activity/episodes",{q:el("ac-search").value,venue:el("ac-venue").value,sort:el("ac-sort").value,minimum:el("ac-min").value,limit:100});if(t!==ticket)return;
+        const d=await api("/activity/episodes",{q:el("ac-search").value,venue:el("ac-venue").value,sort:el("ac-sort").value,minimum:el("ac-min").value,min_notional:el("ac-notional").value,limit:100});if(t!==ticket)return;
         el("ac-content").innerHTML = d.items.length ? `<table class="rs-table"><thead><tr><th>Market / episode</th><th>Outcome</th><th>Executed</th><th>Anomaly percentile</th><th>Price</th><th>Evidence</th><th>Time</th></tr></thead><tbody>${d.items.map(r=>`<tr tabindex="0" data-ac-episode="${esc(r.episode_id)}"><td><b>${esc(r.title)}</b><div class="meta">${esc(r.venue)} · ${r.n_fills} fills</div></td>${td(`${r.direction>0?"Buy":"Sell"} ${r.outcome}`)}${td(money(r.notional))}${td(score(r.anomaly))}${td(pct(r.price))}${td(r.quality.book_available?"Trades + book":"Trades only")}${td(date(r.cutoff_ts))}</tr>`).join("")}</tbody></table>` : '<p class="note">No matching episodes yet. Inspect Data coverage for collection progress or broaden the filters.</p>';
       } else if(tab==="models") {
         const d=await api("/activity/models");if(t!==ticket)return;
