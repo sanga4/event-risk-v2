@@ -196,3 +196,11 @@ def test_hot_cache_compaction_preserves_remote_history_and_unpublished_rows(monk
     s.compact()
     assert remote.execute("SELECT count(*) FROM activity_trades").fetchone()[0]==5
     assert {r["trade_id"] for r in s.rows("SELECT trade_id FROM activity_trades")}=={"3","4","unpublished"}
+
+
+def test_unchanged_dataset_does_not_rewrite_previous_features():
+    s=Store(":memory:");now=1000000
+    s.put("activity_markets",[dict(market_key="polymarket:m",venue="polymarket",market_id="m",event_id="e",updated_at=now)])
+    s.put("activity_trades",[trade(i,now-20000+i*60)|dict(source="fixture",updated_at=now) for i in range(40)])
+    assert make_dataset(s,now=now)["episodes"]==40
+    assert make_dataset(s,now=now+1)["episodes"]==0

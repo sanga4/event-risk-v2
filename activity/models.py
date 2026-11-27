@@ -26,7 +26,7 @@ def make_dataset(store, market_keys=None, now=None):
             continue
         books = store.rows("SELECT * FROM activity_books WHERE venue=? AND market_id=? ORDER BY ts", (m["venue"],m["market_id"]))
         episodes = build_episodes(trades, books, now=now)
-        existing={r["episode_id"]:r for r in store.rows("SELECT episode_id,features,quality FROM activity_episodes WHERE venue=? AND market_id=?",(m["venue"],m["market_id"]))}
+        existing={r["episode_id"]:r for r in store.rows("SELECT episode_id,features,quality,label,label_details FROM activity_episodes WHERE venue=? AND market_id=?",(m["venue"],m["market_id"]))}
         price_by_asset = defaultdict(list)
         for t in trades:
             price_by_asset[t["asset_id"]].append((t["ts"],t["price"]))
@@ -40,6 +40,8 @@ def make_dataset(store, market_keys=None, now=None):
                     e["features"]=previous;e["quality"]=json.loads(old["quality"])
             lab = label_episode(e, price_by_asset[e["asset_id"]], now)
             labels += lab["label"] is not None
+            if old and old["features"]==json.dumps(e["features"],sort_keys=True) and old["quality"]==json.dumps(e["quality"],sort_keys=True) and old["label"]==lab["label"] and old["label_details"]==json.dumps(lab,sort_keys=True):
+                continue
             records.append(e | dict(label=lab["label"], label_details=lab,
                                    family_id=f"{m['venue']}:{m['event_id'] or m['market_id']}",updated_at=now))
         count += store.put("activity_episodes",records)
@@ -212,7 +214,7 @@ def score(store, since=None):
     model,bundle=load_latest(store)
     if not model:
         return dict(status="waiting_for_model",scored=0)
-    sql="SELECT e.* FROM activity_episodes e LEFT JOIN activity_scores s ON s.episode_id=e.episode_id AND s.model_id=? WHERE s.episode_id IS NULL"
+    sql="SELECT e.* FROM activity_episodes e LEFT JOIN activity_scores s ON s.episode_id=e.episode_id AND s.model_id=? WHERE (s.episode_id IS NULL OR e.updated_at>s.updated_at)"
     params=[model["model_id"]]
     if since is not None:
         sql+=" AND e.cutoff_ts>=?";params.append(since)
