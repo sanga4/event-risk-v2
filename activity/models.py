@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .core import FEATURES, FEATURE_VERSION, LABEL_VERSION, PriceSeries, build_episodes, digest, explain, label_episode
 
-MODEL_VERSION="activity-v1.2"
+MODEL_VERSION="activity-v1.3"
 
 
 def make_dataset(store, market_keys=None, now=None):
@@ -26,12 +26,18 @@ def make_dataset(store, market_keys=None, now=None):
             continue
         books = store.rows("SELECT * FROM activity_books WHERE venue=? AND market_id=? ORDER BY ts", (m["venue"],m["market_id"]))
         episodes = build_episodes(trades, books, now=now)
+        existing={r["episode_id"]:r for r in store.rows("SELECT episode_id,features,quality FROM activity_episodes WHERE venue=? AND market_id=?",(m["venue"],m["market_id"]))}
         price_by_asset = defaultdict(list)
         for t in trades:
             price_by_asset[t["asset_id"]].append((t["ts"],t["price"]))
         price_by_asset = {a: PriceSeries(p) for a,p in price_by_asset.items()}
         records = []
         for e in episodes:
+            old=existing.get(e["episode_id"])
+            if old:
+                previous=json.loads(old["features"])
+                if (previous["book_available"] and not e["features"]["book_available"]) or (previous["warmup"] and not e["features"]["warmup"]):
+                    e["features"]=previous;e["quality"]=json.loads(old["quality"])
             lab = label_episode(e, price_by_asset[e["asset_id"]], now)
             labels += lab["label"] is not None
             records.append(e | dict(label=lab["label"], label_details=lab,
@@ -119,7 +125,7 @@ def train(store, minimum=100):
     if store.path != ":memory:":
         import gzip
         root=Path(store.path).parent/"datasets";root.mkdir(parents=True,exist_ok=True)
-        path=root/(dataset_hash+".jsonl.gz")
+        path=root/(dataset_hash+"-"+MODEL_VERSION+".jsonl.gz")
         with gzip.open(path,"wt") as out:
             out.write(json.dumps(dict(record_type="manifest",model_version=MODEL_VERSION,reviews=latest_reviews),sort_keys=True)+"\n")
             for row in sample:out.write(json.dumps(row,sort_keys=True,default=str)+"\n")
@@ -158,6 +164,10 @@ def train(store, minimum=100):
         metrics["supervised_training_rows"]=len(train_rows)
         metrics["supervised_training_cutoff"]=max(r["cutoff_ts"] for r in train_rows)
         metrics["supervised_training_positives"]=sum(r["label"] for r in train_rows)
+        v=metrics.get("validation",{})
+        metrics["forecast_gate"]="insufficient_validation_examples" if v.get("positives",0)<10 else "above_validation_baseline" if v.get("pr_auc",0)>v.get("baseline_pr_auc",1)+.02 and v.get("precision_top_k",0)>=v.get("baseline_precision_top_k",1) else "not_above_validation_baseline"
+        # Research challengers remain shadow outputs even when the validation baseline is exceeded.
+        metrics["forecast_use"]="shadow_only"
         metrics["limitations"]=["No independent insider-status labels", "No public-news timeline", "Historical trade-price targets can contain bid/ask bounce"]
         if metrics["supervised_training_positives"]<25:
             metrics["limitations"].append("Fewer than 25 positive training episodes; forecast is a weak experimental challenger")
@@ -219,7 +229,7 @@ def score(store, since=None):
             warm=bool(e["features"]["warmup"])
             records.append(dict(score_id=digest([e["episode_id"],model["model_id"]]),episode_id=e["episode_id"],
                 model_id=model["model_id"],anomaly=float(a) if warm else None,repricing_score=float(p) if p is not None and warm else None,
-                forecast_status="insufficient_baseline" if not warm else ("historical_training_row" if e["cutoff_ts"]<=bundle["metrics"].get("supervised_training_cutoff",bundle["metrics"]["training_cutoff"]) else "experimental_uncalibrated_shadow") if p is not None else "insufficient_training_labels",
+                forecast_status="insufficient_baseline" if not warm else ("historical_training_row" if e["cutoff_ts"]<=bundle["metrics"].get("supervised_training_cutoff",bundle["metrics"]["training_cutoff"]) else "shadow_only: "+bundle["metrics"].get("forecast_gate","unvalidated")) if p is not None else "insufficient_training_labels",
                 review_score=float(rp) if rp is not None and warm else None,
                 review_status=bundle["metrics"].get("review_status","waiting_for_independent_review_labels"),
                 reasons=explain(e),updated_at=time.time()))

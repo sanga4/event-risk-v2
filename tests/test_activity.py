@@ -183,3 +183,16 @@ def test_live_burst_resumes_backlog_without_losing_checkpoint(monkeypatch):
     state=s.rows("SELECT state,cursor FROM activity_coverage")[0]
     assert state==dict(state="caught_up_since_checkpoint",cursor=None)
     assert len(s.rows("SELECT * FROM activity_trades"))==4
+
+
+def test_hot_cache_compaction_preserves_remote_history_and_unpublished_rows(monkeypatch):
+    monkeypatch.setenv("ACTIVITY_HOT_TRADES","2")
+    s=Store(":memory:");remote=duckdb.connect();now=time.time()
+    rows=[dict(trade_id=str(i),ts=float(i),updated_at=now) for i in range(5)]
+    s.put("activity_trades",rows)
+    assert s.compact()=={}
+    s.mirror(remote)
+    s.put("activity_trades",[dict(trade_id="unpublished",ts=-1,updated_at=now+100)])
+    s.compact()
+    assert remote.execute("SELECT count(*) FROM activity_trades").fetchone()[0]==5
+    assert {r["trade_id"] for r in s.rows("SELECT trade_id FROM activity_trades")}=={"3","4","unpublished"}

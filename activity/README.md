@@ -17,6 +17,11 @@ labels as observations arrive, trains every six hours, and publishes analytical 
 to MotherDuck every two minutes. Actual cycle length depends on venue/DB response time.
 Only one worker may own a volume. Live selected markets are bounded and historical
 recovery proceeds through a separate queue; collection scope is shown in the UI.
+After successful analytical publication, the hot spool retains bounded recent trades,
+episodes, scores and book snapshots. Full published history stays in MotherDuck and
+the original-message archive. Recorded feature evidence is preserved when an older
+supporting book leaves the hot cache. Independent research can restore published
+history to a separate larger spool; production training uses its current hot population.
 
 `ACTIVITY_CATALOG_LIMIT=20000`, `ACTIVITY_LIVE_MARKETS=20`,
 `ACTIVITY_HISTORY_MARKETS_PER_CYCLE=6`, `ACTIVITY_HISTORY_PAGES=10` control the initial

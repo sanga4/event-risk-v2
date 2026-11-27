@@ -67,6 +67,25 @@ class Store:
     def heartbeat(self, **details):
         self.put("activity_heartbeat", [dict(worker_id="activity", details=details, updated_at=time.time())])
 
+    def compact(self):
+        """Bound the hot spool only after successful publication. Full history remains remote.
+        SQLite reuses freed pages; checkpoint bounds the WAL without a blocking VACUUM.
+        """
+        row=self.con.execute("SELECT watermark FROM mirror_state WHERE name='motherduck'").fetchone()
+        if not row:return {}
+        watermark=row[0];counts={}
+        limits={"activity_trades":(int(os.getenv("ACTIVITY_HOT_TRADES","200000")),"ts"),
+                "activity_episodes":(int(os.getenv("ACTIVITY_HOT_EPISODES","75000")),"cutoff_ts"),
+                "activity_scores":(150000,"updated_at"),"activity_books":(20000,"ts")}
+        for table,(limit,column) in limits.items():
+            before=self.con.total_changes
+            self.con.execute(f"DELETE FROM {table} WHERE updated_at<=? AND rowid NOT IN (SELECT rowid FROM {table} ORDER BY {column} DESC,rowid DESC LIMIT ?)",(watermark,limit))
+            counts[table]=self.con.total_changes-before
+        # Mirrored model versions and dataset snapshots remain archived; keep five hot artifacts.
+        self.con.execute("DELETE FROM activity_models WHERE updated_at<=? AND model_id NOT IN (SELECT model_id FROM activity_models ORDER BY updated_at DESC LIMIT 5)",(watermark,))
+        self.con.commit();self.con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return counts
+
     def mirror(self, remote):
         """Publish committed local changes atomically per batch; retry safely after interruption."""
         import pyarrow as pa
@@ -76,10 +95,8 @@ class Store:
         until = time.time()
         counts = {}
         for table in TABLES:
-            # Depth archive remains local/S3; mirror a bounded recent snapshot population.
-            extra = " AND ts >= ?" if table == "activity_books" else ""
-            params = (since, until, until - 86400) if extra else (since, until)
-            rows = self.rows(f"SELECT * FROM {table} WHERE updated_at > ? AND updated_at <= ?{extra}", params)
+            # Mirror all selected snapshots, including actual imported historical books.
+            rows = self.rows(f"SELECT * FROM {table} WHERE updated_at > ? AND updated_at <= ?", (since,until))
             counts[table] = len(rows)
             for i in range(0, len(rows), 5000):
                 batch = rows[i:i+5000]

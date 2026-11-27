@@ -141,6 +141,7 @@ class Worker:
                 store.heartbeat(**self.state)
                 if cycle-last_publish>int(os.getenv("ACTIVITY_PUBLISH_SECONDS","120")):
                     recorded(store,"publish",lambda:store.mirror(remote));last_publish=cycle
+                    recorded(store,"compact_hot_cache",store.compact)
                 cycles+=1
             except Exception as exc:
                 log.exception("activity cycle failed")
